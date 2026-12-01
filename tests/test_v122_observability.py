@@ -9,12 +9,16 @@ from types import SimpleNamespace
 from typing import Any, List
 
 import asyncpg
-import httpx
 import pytest
 from conftest import TEST_DSN, VOCAB_DIM, _db_reachable, fake_embed, make_config
 from openai import AsyncOpenAI
 from post_graph import WireBytesEvent
 from pydantic import BaseModel
+
+try:
+    import httpx2 as httpx
+except ImportError:
+    import httpx  # type: ignore[no-redef]
 
 import post_graph_rag
 from post_graph_rag import (
