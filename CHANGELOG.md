@@ -3,6 +3,31 @@
 Releases before 1.13.0 are recorded in the git history and in the GitHub
 releases page; this file starts where the first entry was written.
 
+## 1.21.0
+
+### Changed
+
+- Require `post-graph >= 1.17.0` (`crajah/post-graph#7`), gaining multi-space
+  batched reads (`spaces=`), read-only session batching (`reading()`), single-query
+  `table_watermarks()`, batch `get_vertices_by_ids()` / `get_edges_by_ids()`,
+  zero-`jsonb_each` nested dot-path payload projection (PostgreSQL 17+ `JSON_TABLE`
+  / PG 16 direct extraction), keyset cursor pagination, raw UTF-8 JSON bytes
+  passthrough, outgoing edge `idx_*_from (realm, from_id)` indexes, lean table
+  options (`temporal_keys=()`, `history=False`, `gin_opclass`), and B-tree-aligned
+  `eq_filters`.
+- `RAGGraphStore.initialize_schema()`, `_verify_embedding_model_fingerprint()`, and
+  `record_retrieval_event()` now create non-temporal, no-history auxiliary tables
+  (`doc_mentions`, `community_members`, `community_children`, `retrieval_events`,
+  and `realm_metadata`) with `temporal_keys=(), history=False` — eliminating unused
+  temporal generated columns, indexes, and `_data` shadow tables while gaining
+  `idx_*_from` on all edge tables.
+- `RAGGraphStore.latest_graph_write()` now delegates to `client.table_watermarks()`
+  (single `UNION ALL` aggregate query honoring `FORCE RLS`).
+- `RAGGraphStore.get_relations_by_ids()` now runs inside `async with client.reading()`
+  using `get_edges_by_ids()` and `get_vertices_by_ids()` (single shared read-only
+  connection & transaction, zero hand-written SQL).
+- `RAGGraphStore.communities_at_level()` now uses B-tree-aligned `eq_filters={"level": level}`.
+
 ## 1.20.2
 
 ### Changed

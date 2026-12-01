@@ -192,13 +192,17 @@ class RAGGraphStore:
                 "doc_mentions",
                 from_vertex_table="documents",
                 to_vertex_table="entities",
-                realm=self.realm
+                realm=self.realm,
+                temporal_keys=(),
+                history=False,
             )
             await self.client.create_edge_table(
                 "community_members",
                 from_vertex_table="communities",
                 to_vertex_table="entities",
-                realm=self.realm
+                realm=self.realm,
+                temporal_keys=(),
+                history=False,
             )
             # Hierarchy edges: parent community -> child community. Deleting a
             # community cascades these away with it, so clear_communities needs
@@ -207,7 +211,9 @@ class RAGGraphStore:
                 "community_children",
                 from_vertex_table="communities",
                 to_vertex_table="communities",
-                realm=self.realm
+                realm=self.realm,
+                temporal_keys=(),
+                history=False,
             )
         except Exception as e:
             raise SchemaError(f"Failed to create edge tables: {e}") from e
@@ -216,7 +222,12 @@ class RAGGraphStore:
             # Coverage telemetry table: plain rows, no vector column. Created
             # only when the flag is on, so realms of non-telemetry users gain
             # nothing.
-            await self.client.create_vertex_table("retrieval_events", realm=self.realm)
+            await self.client.create_vertex_table(
+                "retrieval_events",
+                realm=self.realm,
+                temporal_keys=(),
+                history=False,
+            )
             await self.client.create_payload_index("retrieval_events", realm=self.realm, key="ts")
 
         # Belief-time delta polls run range predicates over these payload
@@ -360,7 +371,12 @@ class RAGGraphStore:
         """
         if not (self.config.enforce_embedding_model_match and self.config.embedding_model):
             return
-        await self.client.create_vertex_table("realm_metadata", realm=self.realm)
+        await self.client.create_vertex_table(
+            "realm_metadata",
+            realm=self.realm,
+            temporal_keys=(),
+            history=False,
+        )
         existing = await self.client.find_vertices(
             "realm_metadata",
             realm=self.realm,
@@ -1818,21 +1834,15 @@ class RAGGraphStore:
     async def latest_graph_write(self, space: Optional[str] = None) -> Optional[str]:
         """Most recent write to entities or relations, for staleness checks."""
         target_space = space or self.space
-        args: List[Any] = [self.realm]
-        clause = ""
-        if target_space and target_space != RESERVED_SPACE_ALL:
-            args.append(target_space)
-            clause = " AND space = $2"
-        ents = self.client._get_table_ref("entities", self.realm)
-        rels = self.client._get_table_ref("relations", self.realm)
-        rows = await self.client._fetch(
-            f"SELECT max(t) AS latest FROM ("
-            f"  SELECT max(greatest(created_at, updated_at)) t FROM {ents} WHERE realm = $1{clause}"
-            f"  UNION ALL"
-            f"  SELECT max(greatest(created_at, updated_at)) t FROM {rels} WHERE realm = $1{clause}"
-            f") x", *args
+        watermarks = await self.client.table_watermarks(
+            ["entities", "relations"],
+            realm=self.realm,
+            space=target_space,
         )
-        latest = rows[0]["latest"] if rows else None
+        latest = max(
+            (wm.max_updated_at for wm in watermarks.values() if wm.max_updated_at is not None),
+            default=None,
+        )
         return latest.isoformat() if latest else None
 
     async def oldest_community_build(self, space: Optional[str] = None) -> Optional[str]:
@@ -1863,7 +1873,7 @@ class RAGGraphStore:
             "communities",
             realm=self.realm,
             space=space or self.space,
-            where=[("level", "=", level)],
+            eq_filters={"level": level},
             include_embedding=False,
         )
 
@@ -1979,8 +1989,12 @@ class RAGGraphStore:
                 # this failed quietly -- it is best-effort -- which means the
                 # events simply stopped, which is worse than noisy.
                 if not await self._relation_exists("retrieval_events"):
-                    await self.client.create_vertex_table("retrieval_events",
-                                                          realm=self.realm)
+                    await self.client.create_vertex_table(
+                        "retrieval_events",
+                        realm=self.realm,
+                        temporal_keys=(),
+                        history=False,
+                    )
                     await self.client.create_payload_index("retrieval_events",
                                                            realm=self.realm, key="ts")
                 self._events_table_ready = True
@@ -2353,7 +2367,7 @@ class RAGGraphStore:
 
     async def get_relations_by_ids(self, edge_ids: List[str],
                                    include_dormant: bool = False) -> List[Tuple[Edge, Vertex, Vertex]]:
-        """Load relations and both endpoint vertices in two queries.
+        """Load relations and both endpoint vertices in two batched queries over one read session.
 
         Traversal returns identifiers; synthesis needs names and descriptions.
         Fetching each edge and vertex individually would issue thousands of round
@@ -2361,29 +2375,33 @@ class RAGGraphStore:
         """
         if not edge_ids:
             return []
-        rel_ref = self.client._get_table_ref("relations", self.realm)
-        ent_ref = self.client._get_table_ref("entities", self.realm)
-        dormant_sql = "" if include_dormant else " AND " + _not_dormant()
-        rows = await self.client._fetch(
-            f"SELECT id, realm, space, from_id, to_id, relation_type, payload, created_at, updated_at "
-            f"FROM {rel_ref} WHERE realm = $1 AND id = ANY($2::bigint[])"
-            f"{dormant_sql}",
-            self.realm, [int(e) for e in edge_ids],
-        )
-        wanted = {r["from_id"] for r in rows} | {r["to_id"] for r in rows}
-        if not wanted:
-            return []
-        ent_rows = await self.client._fetch(
-            f"SELECT id, realm, space, payload, created_at, updated_at "
-            f"FROM {ent_ref} WHERE realm = $1 AND id = ANY($2::bigint[])",
-            self.realm, list(wanted),
-        )
-        vertices = {r["id"]: self._row_to_vertex(r) for r in ent_rows}
+        async with self.client.reading() as ro:
+            edges = await ro.get_edges_by_ids(
+                "relations",
+                realm=self.realm,
+                edge_ids=edge_ids,
+                include_embedding=False,
+            )
+            if not include_dormant:
+                edges = [
+                    e for e in edges
+                    if (e.payload or {}).get("dormant_since") is None
+                ]
+            wanted = {e.from_id for e in edges} | {e.to_id for e in edges}
+            if not wanted:
+                return []
+            ents = await ro.get_vertices_by_ids(
+                "entities",
+                realm=self.realm,
+                vertex_ids=list(wanted),
+                include_embedding=False,
+            )
+        vertices = {v.id: v for v in ents}
         out = []
-        for r in rows:
-            src, tgt = vertices.get(r["from_id"]), vertices.get(r["to_id"])
+        for edge in edges:
+            src, tgt = vertices.get(edge.from_id), vertices.get(edge.to_id)
             if src and tgt:
-                out.append((self._row_to_edge(r), src, tgt))
+                out.append((edge, src, tgt))
         return out
 
     @staticmethod
