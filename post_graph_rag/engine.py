@@ -6,11 +6,11 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
-from post_graph import Vertex
+from post_graph import Vertex, WireBytesCallback
 
 from post_graph_rag.chunking import make_paragraph_chunker
 from post_graph_rag.communities import default_detector, group_by_community
-from post_graph_rag.config import RAGConfig
+from post_graph_rag.config import RAGConfig, _validate_sync_callback
 from post_graph_rag.errors import EmbeddingError, ExtractionError, RAGError
 from post_graph_rag.extractor import (
     ExtractionResult,
@@ -19,7 +19,7 @@ from post_graph_rag.extractor import (
     normalise_predicate,
 )
 from post_graph_rag.graph_store import RAGGraphStore
-from post_graph_rag.llm import LLMService
+from post_graph_rag.llm import LLMService, RagLlmUsageCallback
 from post_graph_rag.models import (
     DocumentContext,
     DocumentMetadata,
@@ -178,9 +178,20 @@ class GraphRAG:
         connection=None,
         *,
         llm_service: Optional[LLMService] = None,
+        on_usage: Optional[RagLlmUsageCallback] = None,
+        on_wire_bytes: Optional[WireBytesCallback] = None,
+        track_wire_bytes: bool = False,
     ):
         self.config = config or RAGConfig()
-        self.llm = llm or llm_service or LLMService(self.config)
+        _validate_sync_callback(on_usage, "on_usage")
+        _validate_sync_callback(on_wire_bytes, "on_wire_bytes")
+        supplied_llm = llm or llm_service
+        if supplied_llm is not None:
+            self.llm = supplied_llm
+            if on_usage is not None and getattr(self.llm, "on_usage", None) is None:
+                self.llm.on_usage = on_usage
+        else:
+            self.llm = LLMService(self.config, on_usage=on_usage)
         self.extractor = extractor or GraphExtractor(
             self.llm,
             system_prompt=self.config.extraction_prompt,
@@ -205,7 +216,12 @@ class GraphRAG:
         self.reporter = reporter or CommunityReporter(
             self.llm, system_prompt=self.config.community_report_prompt
         )
-        self.store = RAGGraphStore(self.config, connection=connection)
+        self.store = RAGGraphStore(
+            self.config,
+            connection=connection,
+            on_wire_bytes=on_wire_bytes,
+            track_wire_bytes=track_wire_bytes,
+        )
 
     def set_functional_predicates(self, preds: Set[str]) -> None:
         """Replace active functional predicates on both config and extractor."""

@@ -3,6 +3,33 @@
 Releases before 1.13.0 are recorded in the git history and in the GitHub
 releases page; this file starts where the first entry was written.
 
+## 1.22.0
+
+### Added
+
+- **Structured LLM & embedding usage observer (`RagLlmUsageEvent`, `RagLlmUsageCallback`, `on_usage`)**:
+  exported `RagLlmUsageEvent` (frozen dataclass with `slots=True`) and `RagLlmUsageCallback`
+  from `post_graph_rag`, and accepted `on_usage` on `RAGConfig`, `LLMService`, and `GraphRAG`
+  (`crajah/post-graph-rag#9`).
+- **Raw response header & streaming usage capture in `LLMService`**:
+  when `on_usage` is configured, chat (`op="chat"`), structured parse (`op="structured"`),
+  streaming (`op="stream"`), and single/batched embedding (`op="embedding"`) calls execute via
+  OpenAI SDK `.with_raw_response`, capturing LiteLLM headers (`x-litellm-response-cost`,
+  `x-litellm-model-name`), cached/reasoning token details (`prompt_tokens_details.cached_tokens`,
+  `completion_tokens_details.reasoning_tokens`), provider cost (`usage.cost`), and 1-based
+  retry/failover attempt counts. Streaming calls pass `stream_options={"include_usage": True}`
+  with automatic fallback for providers that reject `stream_options`. Observer exceptions are
+  caught and logged without failing RAG operations.
+- **PGv3 wire-byte observer forwarding (`on_wire_bytes`, `track_wire_bytes`)**:
+  require `post-graph >= 1.18.1` (`crajah/post-graph#8`) and forward `on_wire_bytes` /
+  `track_wire_bytes` from `RAGConfig`, `GraphRAG`, and `RAGGraphStore` cleanly to the
+  underlying `AsyncPostGraph` client across both managed pools and caller-supplied connections.
+- **Non-blocking callback enforcement**:
+  reject `async def` / coroutine-function callbacks and non-callables immediately with
+  `TypeError` at registration (`RAGConfig`, `LLMService`, `RAGGraphStore`, `GraphRAG`),
+  cleanly close any awaitable returned dynamically at runtime, and emit a warning when a
+  callback blocks the event loop longer than 10 ms.
+
 ## 1.21.0
 
 ### Changed

@@ -926,6 +926,27 @@ Database layer wrapping [`post-graph`](https://github.com/crajah/post-graph).
 - `supersede_conflicting(...)` / `supersede_functional(...)` / `supersede_opposite_polarity(...)` / `mark_superseded(...)` / `get_active_subject_relations(...)`: write-time supersession and active-edge inspection primitives.
 - `document_stats(...)` / `documents_stats(...)` / `document_graph(...)` / `sweep_orphaned_relations(space=None)`: as described under `GraphRAG` above.
 
+### Observability & Metering (`on_usage` and `on_wire_bytes`)
+
+`post-graph-rag` exposes two optional synchronous callbacks with zero overhead when unset:
+
+- **`on_usage: RagLlmUsageCallback`** (on `RAGConfig`, `LLMService`, or `GraphRAG`): receives a frozen `RagLlmUsageEvent` after every chat, structured parse, streaming completion, and embedding call — including retries (`attempt >= 1`), LiteLLM response headers (`x-litellm-response-cost`, `x-litellm-model-name`), cached/reasoning token counts, and `usage.cost`. Streaming calls request `stream_options={"include_usage": True}` automatically and fall back cleanly if the endpoint rejects it.
+- **`on_wire_bytes: WireBytesCallback`** (on `RAGConfig`, `RAGGraphStore`, or `GraphRAG`, powered by `post-graph >= 1.18.1`): forwarded directly to the underlying `AsyncPostGraph` client so every graph read and write reports exact PGv3 `tx_bytes` / `rx_bytes` deltas.
+- **Non-blocking contract**: both callbacks must be fast, synchronous, non-blocking callables (accumulate in memory or `queue.put_nowait`, then flush asynchronously). Passing an `async def` coroutine function raises `TypeError` immediately; runtime blocking past 10 ms logs a warning.
+
+```python
+from post_graph import WireBytesEvent
+from post_graph_rag import GraphRAG, RAGConfig, RagLlmUsageEvent
+
+def on_usage(ev: RagLlmUsageEvent) -> None:
+    print(ev.op, ev.model_served, ev.prompt_tokens, ev.completion_tokens, ev.header_cost_usd)
+
+def on_wire(ev: WireBytesEvent) -> None:
+    print(ev.op, ev.tx_bytes, ev.rx_bytes, ev.rows)
+
+rag = GraphRAG(config, on_usage=on_usage, on_wire_bytes=on_wire)
+```
+
 ---
 
 ## 🗄️ PostgreSQL Database Schema

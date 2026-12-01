@@ -1,18 +1,50 @@
 """LLM and Embedding service wrapper for OpenAI-compatible endpoints."""
 import asyncio
 import collections
+import contextvars
 import hashlib
+import inspect
 import logging
+import math
 import time
-from typing import Any, AsyncIterator, Dict, List, Optional, Type
+from collections.abc import Mapping
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple, Type
 
 from openai import AsyncOpenAI
 from pydantic import BaseModel
 
-from post_graph_rag.config import RAGConfig
+from post_graph_rag.config import RAGConfig, _validate_sync_callback
 from post_graph_rag.errors import EmbeddingError, LLMError
 
 logger = logging.getLogger(__name__)
+
+# Callbacks run inline on the event loop; warn if one blocks past 10 ms.
+_SLOW_CALLBACK_WARN_SECS: float = 0.010
+
+
+@dataclass(frozen=True, slots=True)
+class RagLlmUsageEvent:
+    """Structured token and cost telemetry emitted after an LLM or embedding call."""
+
+    op: str  # "chat" | "structured" | "stream" | "embedding"
+    model_requested: str
+    model_served: str
+    prompt_tokens: int
+    cached_tokens: int
+    completion_tokens: int
+    reasoning_tokens: int
+    provider_cost_usd: Optional[Decimal]
+    header_cost_usd: Optional[Decimal]
+    attempt: int
+
+
+RagLlmUsageCallback = Callable[[RagLlmUsageEvent], None]
+
+# Tracks the 1-based attempt number inside _retry_same / _with_failover without
+# altering the 1-arg ``attempt(model)`` callable contract.
+_ATTEMPT_VAR: contextvars.ContextVar[int] = contextvars.ContextVar("rag_llm_attempt", default=1)
 
 # Conditions worth retrying or failing over to another model, rather than
 # aborting: rate limits, exhausted credits, and upstream server errors.
@@ -37,13 +69,140 @@ def _is_retryable(exc: Exception) -> bool:
     return any(marker in text for marker in RETRYABLE_MARKERS)
 
 
+def _is_stream_options_error(exc: Exception) -> bool:
+    """True when an endpoint or SDK rejected ``stream_options`` specifically."""
+    if isinstance(exc, TypeError) and "stream_options" in str(exc):
+        return True
+    status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    text = str(exc).lower()
+    if "stream_options" in text or "include_usage" in text:
+        return status in (None, 400, 422)
+    return False
+
+
+def _get_header(headers: Any, name: str) -> Optional[str]:
+    """Case-insensitive header lookup supporting httpx.Headers and plain dicts."""
+    if headers is None:
+        return None
+    if hasattr(headers, "get"):
+        val = headers.get(name)
+        if val is not None:
+            return str(val)
+    target = name.lower()
+    if isinstance(headers, Mapping):
+        for k, v in headers.items():
+            if isinstance(k, str) and k.lower() == target and v is not None:
+                return str(v)
+    return None
+
+
+def _field(obj: Any, key: str) -> Any:
+    """Read a field from a mapping, attribute, or Pydantic v2 ``model_extra``."""
+    if obj is None:
+        return None
+    if isinstance(obj, Mapping):
+        return obj.get(key)
+    val = getattr(obj, key, None)
+    if val is not None:
+        return val
+    extra = getattr(obj, "model_extra", None)
+    if isinstance(extra, Mapping):
+        return extra.get(key)
+    return None
+
+
+def _as_int(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _parse_decimal(value: Any) -> Optional[Decimal]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        return None if (value.is_nan() or value.is_infinite()) else value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        value = str(value)
+    elif isinstance(value, int):
+        value = str(value)
+    elif isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return None
+    else:
+        return None
+    try:
+        parsed = Decimal(value)
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if parsed.is_nan() or parsed.is_infinite():
+        return None
+    return parsed
+
+
+def _build_usage_event(
+    op: str,
+    model_requested: str,
+    *,
+    usage: Any,
+    response_model: Optional[str],
+    headers: Any,
+    attempt: int,
+) -> RagLlmUsageEvent:
+    header_model = (_get_header(headers, "x-litellm-model-name") or "").strip()
+    resp_model = (str(response_model).strip() if response_model else "")
+    model_served = header_model or resp_model or model_requested
+
+    raw_prompt = _field(usage, "prompt_tokens")
+    if raw_prompt is None and op == "embedding":
+        raw_prompt = _field(usage, "total_tokens")
+    prompt_tokens = _as_int(raw_prompt)
+
+    prompt_details = _field(usage, "prompt_tokens_details")
+    cached_tokens = _as_int(_field(prompt_details, "cached_tokens"))
+
+    completion_tokens = _as_int(_field(usage, "completion_tokens"))
+    completion_details = _field(usage, "completion_tokens_details")
+    reasoning_tokens = _as_int(_field(completion_details, "reasoning_tokens"))
+
+    provider_cost_usd = _parse_decimal(_field(usage, "cost"))
+    header_cost_usd = _parse_decimal(_get_header(headers, "x-litellm-response-cost"))
+
+    return RagLlmUsageEvent(
+        op=op,
+        model_requested=model_requested,
+        model_served=model_served,
+        prompt_tokens=prompt_tokens,
+        cached_tokens=cached_tokens,
+        completion_tokens=completion_tokens,
+        reasoning_tokens=reasoning_tokens,
+        provider_cost_usd=provider_cost_usd,
+        header_cost_usd=header_cost_usd,
+        attempt=max(1, int(attempt)),
+    )
+
+
 class LLMService:
-    def __init__(self, config: RAGConfig):
+    def __init__(
+        self,
+        config: RAGConfig,
+        *,
+        on_usage: Optional[RagLlmUsageCallback] = None,
+    ):
         self.config = config
         self.client = AsyncOpenAI(
             base_url=config.api_base,
             api_key=config.api_key
         )
+        effective_on_usage = on_usage if on_usage is not None else config.on_usage
+        _validate_sync_callback(effective_on_usage, "on_usage")
+        self.on_usage: Optional[RagLlmUsageCallback] = effective_on_usage
         # Which model actually served each successful call, not which one was
         # configured. With fallbacks enabled those differ, and silently so: a
         # router cooldown mid-run can leave half a graph extracted by the
@@ -51,6 +210,67 @@ class LLMService:
         # afterwards from a graph the primary built alone. Extraction variance
         # is large enough that this changes what a measurement means.
         self.served: collections.Counter = collections.Counter()
+
+    # ------------------------------------------------------------ telemetry
+
+    def _emit_usage(self, event: RagLlmUsageEvent) -> None:
+        cb = self.on_usage
+        if cb is None:
+            return
+        start = time.perf_counter()
+        try:
+            result = cb(event)
+        except Exception:
+            logger.warning(
+                "on_usage callback raised an exception for op=%s model=%s; ignoring.",
+                event.op,
+                event.model_requested,
+                exc_info=True,
+            )
+            return
+        elapsed = time.perf_counter() - start
+        cb_name = getattr(cb, "__qualname__", None) or getattr(cb, "__name__", type(cb).__name__)
+        if inspect.isawaitable(result):
+            if inspect.iscoroutine(result):
+                result.close()
+            logger.error(
+                "on_usage callback %s returned an awaitable (%s) for op=%s; "
+                "callbacks must be synchronous and non-blocking — event ignored.",
+                cb_name,
+                type(result).__name__,
+                event.op,
+            )
+            return
+        if elapsed > _SLOW_CALLBACK_WARN_SECS:
+            logger.warning(
+                "on_usage callback %s blocked the event loop for %.2fms (>%.0fms threshold) "
+                "on op=%s; callbacks must be non-blocking (accumulate in-memory or use "
+                "queue.put_nowait).",
+                cb_name,
+                elapsed * 1000.0,
+                _SLOW_CALLBACK_WARN_SECS * 1000.0,
+                event.op,
+            )
+
+    async def _call_raw(self, resource: Any, method_name: str, **kwargs: Any) -> Tuple[Any, Any]:
+        """Invoke an OpenAI resource method, capturing HTTP headers when ``on_usage`` is set."""
+        if self.on_usage is not None:
+            raw_resource = getattr(resource, "with_raw_response", None)
+            if raw_resource is not None:
+                raw_method = getattr(raw_resource, method_name, None)
+                if raw_method is not None:
+                    raw_response = await raw_method(**kwargs)
+                    headers = getattr(raw_response, "headers", None)
+                    parse_fn = getattr(raw_response, "parse", None)
+                    if callable(parse_fn):
+                        parsed = parse_fn()
+                        if inspect.isawaitable(parsed):
+                            parsed = await parsed
+                    else:
+                        parsed = raw_response
+                    return parsed, headers
+        method = getattr(resource, method_name)
+        return await method(**kwargs), None
 
     # -------------------------------------------------------------- embeddings
 
@@ -76,11 +296,22 @@ class LLMService:
         async def attempt(_model: str):
             # Embedding models are not interchangeable across vector spaces, so
             # only the configured one is retried — never failed over.
-            response = await self.client.embeddings.create(
+            response, headers = await self._call_raw(
+                self.client.embeddings,
+                "create",
                 input=text,
                 model=self.config.embedding_model,
                 **self._encoding_format_kwargs(),  # type: ignore[arg-type]
             )
+            if self.on_usage is not None:
+                self._emit_usage(_build_usage_event(
+                    "embedding",
+                    self.config.embedding_model,
+                    usage=getattr(response, "usage", None),
+                    response_model=getattr(response, "model", None),
+                    headers=headers,
+                    attempt=_ATTEMPT_VAR.get(),
+                ))
             return response.data[0].embedding
 
         try:
@@ -137,11 +368,22 @@ class LLMService:
         """One embedding request, within the endpoint's input limit."""
 
         async def attempt(_model: str):
-            response = await self.client.embeddings.create(
+            response, headers = await self._call_raw(
+                self.client.embeddings,
+                "create",
                 input=texts,
                 model=self.config.embedding_model,
                 **self._encoding_format_kwargs(),  # type: ignore[arg-type]
             )
+            if self.on_usage is not None:
+                self._emit_usage(_build_usage_event(
+                    "embedding",
+                    self.config.embedding_model,
+                    usage=getattr(response, "usage", None),
+                    response_model=getattr(response, "model", None),
+                    headers=headers,
+                    attempt=_ATTEMPT_VAR.get(),
+                ))
             # The API may return results out of order; index is authoritative.
             ordered = sorted(response.data, key=lambda d: d.index)
             return [d.embedding for d in ordered]
@@ -244,6 +486,7 @@ class LLMService:
         last: Optional[Exception] = None
         deadline = self._deadline()
         for tries in range(1, max(1, self.config.max_retries) + 1):
+            token = _ATTEMPT_VAR.set(tries)
             try:
                 return await attempt(self.config.embedding_model)
             except Exception as e:
@@ -258,6 +501,8 @@ class LLMService:
                     break
                 if tries < self.config.max_retries:
                     await asyncio.sleep(self.config.retry_backoff_secs * tries)
+            finally:
+                _ATTEMPT_VAR.reset(token)
         raise last if last else RuntimeError(f"{what} failed")
 
     def _model_candidates(self, role: Optional[str] = None) -> List[str]:
@@ -285,8 +530,11 @@ class LLMService:
         last: Optional[Exception] = None
         deadline = self._deadline()
         candidates = self._model_candidates(role)
+        attempt_num = 0
         for model in candidates:
             for tries in range(1, max(1, self.config.max_retries) + 1):
+                attempt_num += 1
+                token = _ATTEMPT_VAR.set(attempt_num)
                 try:
                     result = await attempt(model)
                     self.served[model] += 1
@@ -308,6 +556,8 @@ class LLMService:
                         ) from e
                     if tries < self.config.max_retries:
                         await asyncio.sleep(self.config.retry_backoff_secs * tries)
+                finally:
+                    _ATTEMPT_VAR.reset(token)
             logger.warning("%s: giving up on model '%s'; trying next candidate.", what, model)
 
         raise LLMError(
@@ -334,11 +584,22 @@ class LLMService:
         """
         if response_format is not None:
             async def structured(model: str):
-                response = await self.client.beta.chat.completions.parse(
+                response, headers = await self._call_raw(
+                    self.client.beta.chat.completions,
+                    "parse",
                     model=model,
                     messages=messages,  # type: ignore[arg-type]
-                    response_format=response_format
+                    response_format=response_format,
                 )
+                if self.on_usage is not None:
+                    self._emit_usage(_build_usage_event(
+                        "structured",
+                        model,
+                        usage=getattr(response, "usage", None),
+                        response_model=getattr(response, "model", None),
+                        headers=headers,
+                        attempt=_ATTEMPT_VAR.get(),
+                    ))
                 return response.choices[0].message.parsed
 
             try:
@@ -350,10 +611,21 @@ class LLMService:
                 logger.warning("Structured output unsupported or exhausted (%s); retrying unstructured.", str(e)[:160])
 
         async def plain(model: str):
-            response = await self.client.chat.completions.create(
+            response, headers = await self._call_raw(
+                self.client.chat.completions,
+                "create",
                 model=model,
-                messages=messages  # type: ignore[arg-type]
+                messages=messages,  # type: ignore[arg-type]
             )
+            if self.on_usage is not None:
+                self._emit_usage(_build_usage_event(
+                    "chat",
+                    model,
+                    usage=getattr(response, "usage", None),
+                    response_model=getattr(response, "model", None),
+                    headers=headers,
+                    attempt=_ATTEMPT_VAR.get(),
+                ))
             return response.choices[0].message.content or ""
 
         return await self._with_failover(plain, "Chat completion", role)
@@ -369,18 +641,49 @@ class LLMService:
         previously raised AttributeError because this method did not exist.
         """
         async def open_stream(model: str):
-            return await self.client.chat.completions.create(
-                model=model,
-                messages=messages,  # type: ignore[arg-type]
-                stream=True
-            )
+            kwargs: Dict[str, Any] = {
+                "model": model,
+                "messages": messages,  # type: ignore[arg-type]
+                "stream": True,
+            }
+            if self.on_usage is not None:
+                kwargs["stream_options"] = {"include_usage": True}
+            try:
+                stream_obj, headers = await self._call_raw(
+                    self.client.chat.completions, "create", **kwargs
+                )
+            except Exception as exc:
+                if "stream_options" in kwargs and _is_stream_options_error(exc):
+                    logger.debug(
+                        "Streaming provider rejected stream_options for model '%s' (%s); "
+                        "retrying without stream_options.",
+                        model,
+                        str(exc)[:160],
+                    )
+                    kwargs.pop("stream_options", None)
+                    stream_obj, headers = await self._call_raw(
+                        self.client.chat.completions, "create", **kwargs
+                    )
+                else:
+                    raise
+            return stream_obj, headers, model, _ATTEMPT_VAR.get()
 
         # Failover applies to opening the stream. Once tokens have been yielded a
         # retry would duplicate output, so mid-stream failures propagate.
-        stream = await self._with_failover(open_stream, "Streaming chat completion", role)
+        stream, headers, model_requested, stream_attempt = await self._with_failover(
+            open_stream, "Streaming chat completion", role
+        )
 
+        final_usage: Any = None
+        stream_model: Optional[str] = None
         try:
             async for chunk in stream:
+                chunk_model = getattr(chunk, "model", None)
+                if chunk_model:
+                    stream_model = chunk_model
+                chunk_usage = getattr(chunk, "usage", None)
+                if chunk_usage is not None:
+                    final_usage = chunk_usage
                 if not chunk.choices:
                     continue
                 content = getattr(chunk.choices[0].delta, "content", None)
@@ -390,3 +693,13 @@ class LLMService:
             raise LLMError(
                 f"Streaming chat completion failed mid-stream at {self.config.api_base}: {e}"
             ) from e
+        else:
+            if self.on_usage is not None:
+                self._emit_usage(_build_usage_event(
+                    "stream",
+                    model_requested,
+                    usage=final_usage,
+                    response_model=stream_model,
+                    headers=headers,
+                    attempt=stream_attempt,
+                ))

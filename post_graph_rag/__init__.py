@@ -25,7 +25,7 @@ from post_graph_rag.extractor import (
     normalise_predicate,
 )
 from post_graph_rag.graph_store import RAGGraphStore
-from post_graph_rag.llm import LLMService
+from post_graph_rag.llm import LLMService, RagLlmUsageCallback, RagLlmUsageEvent
 from post_graph_rag.models import (
     CommunityCoverage,
     DocumentContext,
@@ -37,7 +37,7 @@ from post_graph_rag.models import (
 from post_graph_rag.reporting import CommunityReport, CommunityReporter, Finding
 from post_graph_rag.retention import RetentionReport
 
-__version__ = "1.21.0"
+__version__ = "1.22.0"
 __all__ = [
     "CorpusDelta",
     "RetentionReport",
@@ -64,6 +64,8 @@ __all__ = [
     "CommunityReporter",
     "Finding",
     "LLMService",
+    "RagLlmUsageEvent",
+    "RagLlmUsageCallback",
     "GraphExtractor",
     "Entity",
     "Triple",

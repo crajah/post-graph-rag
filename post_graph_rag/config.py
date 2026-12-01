@@ -1,7 +1,26 @@
 """Configuration dataclass for post-graph-rag."""
+import functools
+import inspect
 import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set
+
+
+def _validate_sync_callback(cb: Any, name: str) -> None:
+    """Reject non-callables and ``async def`` coroutine callbacks at registration."""
+    if cb is None:
+        return
+    if not callable(cb):
+        raise TypeError(f"{name} must be a synchronous callable or None, got {type(cb).__name__}")
+    fn = cb
+    while isinstance(fn, functools.partial):
+        fn = fn.func
+    if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(type(fn).__call__):
+        raise TypeError(
+            f"{name} must be a synchronous, non-blocking callable (not an async coroutine "
+            f"function); accumulate in-memory (e.g. ContextVar or queue.put_nowait) and "
+            f"flush asynchronously."
+        )
 
 # Placeholder accepted by local OpenAI-compatible servers (vLLM, LiteLLM, Ollama)
 # that do not authenticate. Real deployments set OPENAI_API_KEY.
@@ -496,6 +515,18 @@ class RAGConfig:
     enforce_embedding_model_match: bool = field(
         default_factory=lambda: _env("RAG_ENFORCE_EMBEDDING_MODEL", "1").lower() in ("1", "true", "yes")
     )
+
+    # Optional synchronous observability callbacks. Both default to None and
+    # impose zero overhead when unset.
+    #   on_usage(event: RagLlmUsageEvent) -> None
+    #   on_wire_bytes(event: WireBytesEvent) -> None
+    on_usage: Optional[Callable[..., None]] = field(default=None, repr=False, compare=False)
+    on_wire_bytes: Optional[Callable[..., None]] = field(default=None, repr=False, compare=False)
+    track_wire_bytes: bool = False
+
+    def __post_init__(self) -> None:
+        _validate_sync_callback(self.on_usage, "on_usage")
+        _validate_sync_callback(self.on_wire_bytes, "on_wire_bytes")
 
     # Which config field serves which LLM call. Grouped by shared profile
     # rather than by call site: extraction, gleaning and contradiction

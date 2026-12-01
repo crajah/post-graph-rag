@@ -11,10 +11,11 @@ from post_graph import (
     AsyncPostGraph,
     Edge,
     Vertex,
+    WireBytesCallback,
     is_concurrent_creation,
 )
 
-from post_graph_rag.config import RAGConfig
+from post_graph_rag.config import RAGConfig, _validate_sync_callback
 from post_graph_rag.errors import SchemaError
 from post_graph_rag.extractor import date_sort_key, normalise_predicate
 from post_graph_rag.models import DocumentMetadata, DocumentStats
@@ -59,7 +60,14 @@ def _utc_now() -> str:
 
 
 class RAGGraphStore:
-    def __init__(self, config: RAGConfig, connection=None):
+    def __init__(
+        self,
+        config: RAGConfig,
+        connection=None,
+        *,
+        on_wire_bytes: Optional[WireBytesCallback] = None,
+        track_wire_bytes: bool = False,
+    ):
         """The graph store, over its own pool or one the caller supplies.
 
         ``connection`` takes an asyncpg ``Connection`` or ``Pool``. Supplying
@@ -111,10 +119,18 @@ class RAGGraphStore:
         """
         self.config = config
         self._owns_connection = connection is None
+        effective_on_wire_bytes = (
+            on_wire_bytes if on_wire_bytes is not None else config.on_wire_bytes
+        )
+        _validate_sync_callback(effective_on_wire_bytes, "on_wire_bytes")
+        effective_track_wire_bytes = bool(track_wire_bytes or config.track_wire_bytes)
         if connection is not None:
             self.client = AsyncPostGraph(
                 connection_or_pool=connection,
-                schema_per_realm=config.schema_per_realm)
+                schema_per_realm=config.schema_per_realm,
+                on_wire_bytes=effective_on_wire_bytes,
+                track_wire_bytes=effective_track_wire_bytes,
+            )
         else:
             # Only pass what was set, so a caller who configured neither gets
             # asyncpg's own defaults rather than this module's idea of them.
@@ -124,9 +140,14 @@ class RAGGraphStore:
             if config.server_settings is not None:
                 conn_kwargs["server_settings"] = dict(config.server_settings)
             self.client = AsyncPostGraph(
-                dsn=config.db_uri, schema_per_realm=config.schema_per_realm,
-                pool_min_size=config.pool_min_size, pool_max_size=config.pool_max_size,
-                **conn_kwargs)
+                dsn=config.db_uri,
+                schema_per_realm=config.schema_per_realm,
+                pool_min_size=config.pool_min_size,
+                pool_max_size=config.pool_max_size,
+                on_wire_bytes=effective_on_wire_bytes,
+                track_wire_bytes=effective_track_wire_bytes,
+                **conn_kwargs,
+            )
         self.realm = config.realm
         self.space = config.space or "default"
         # Guards the lazily-built lexical index against concurrent first use.
