@@ -168,6 +168,10 @@ class QueryParam:
     use_concepts: Optional[bool] = None         # Enable semantic concept overlay retrieval (None = config.use_concepts)
     max_concept_tokens: Optional[int] = None    # Optional token budget for the Concepts prompt section
     concept_max_depth: Optional[int] = None     # Max downward DAG depth from matched concepts (None = config default)
+    signal_channel: Optional[str] = None        # Signal channel for retrieval modulation (None = config default when enabled)
+    signal_weight: Optional[float] = None       # Multiplicative signal weight in [0, 1] (None = config default)
+    min_signal: Optional[float] = None          # Optional floor in [-1, 1] to filter strongly negative items
+    include_signals_in_context: Optional[bool] = None  # Include compact decayed signal tags in LLM context
 
 
 @dataclass

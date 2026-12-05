@@ -34,6 +34,16 @@ from post_graph_rag.models import (
     DocumentStats,
     OntologySpec,
 )
+from post_graph_rag.signals import (
+    SIGNAL_VERTEX_TABLES,
+    VALID_SIGNAL_SCOPES,
+    InferredSignal,
+    RipplePolicy,
+    RippleReceipt,
+    SignalSpec,
+    build_default_rag_signal_specs,
+    build_rag_ripple_policy,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -199,6 +209,7 @@ class RAGGraphStore:
         similarity search return nothing — a failure mode that is invisible at
         write time and produces irrelevant answers at read time.
         """
+        enable_sig = bool(self.config.enable_signals)
         for table in VERTEX_TABLES:
             try:
                 v_kwargs: Dict[str, Any] = {
@@ -207,6 +218,8 @@ class RAGGraphStore:
                 }
                 if table == "concepts":
                     v_kwargs["promoted_keys"] = ("depth", "origin", "kind", "dirty")
+                if enable_sig and table in SIGNAL_VERTEX_TABLES:
+                    v_kwargs["signals"] = True
                 await self.client.create_vertex_table(table, **v_kwargs)
             except Exception as e:
                 raise SchemaError(
@@ -216,16 +229,18 @@ class RAGGraphStore:
                 ) from e
 
         try:
-            await self.client.create_edge_table(
-                "relations",
-                from_vertex_table="entities",
-                to_vertex_table="entities",
-                realm=self.realm,
+            rel_kwargs: Dict[str, Any] = {
+                "from_vertex_table": "entities",
+                "to_vertex_table": "entities",
+                "realm": self.realm,
                 # Enabling this on a table created without it adds the column
                 # and its index in place; rows written earlier keep a NULL
                 # embedding until re-indexed, and edge search skips those.
-                vector_dim=self.config.embedding_dim if self.config.embed_relations else None
-            )
+                "vector_dim": self.config.embedding_dim if self.config.embed_relations else None,
+            }
+            if enable_sig:
+                rel_kwargs["signals"] = True
+            await self.client.create_edge_table("relations", **rel_kwargs)
             await self.client.create_edge_table(
                 "doc_mentions",
                 from_vertex_table="documents",
@@ -256,30 +271,38 @@ class RAGGraphStore:
             # Semantic concept overlay edge tables (all lean: no temporal columns
             # or _data shadow tables; post-graph FKs cascade edges automatically
             # when an endpoint vertex is deleted).
-            await self.client.create_edge_table(
-                "concept_hierarchy",
-                from_vertex_table="concepts",
-                to_vertex_table="concepts",
-                realm=self.realm,
-                temporal_keys=(),
-                history=False,
-            )
-            await self.client.create_edge_table(
-                "concept_associations",
-                from_vertex_table="concepts",
-                to_vertex_table="concepts",
-                realm=self.realm,
-                temporal_keys=(),
-                history=False,
-            )
-            await self.client.create_edge_table(
-                "entity_concepts",
-                from_vertex_table="entities",
-                to_vertex_table="concepts",
-                realm=self.realm,
-                temporal_keys=(),
-                history=False,
-            )
+            ch_kwargs: Dict[str, Any] = {
+                "from_vertex_table": "concepts",
+                "to_vertex_table": "concepts",
+                "realm": self.realm,
+                "temporal_keys": (),
+                "history": False,
+            }
+            if enable_sig:
+                ch_kwargs["signals"] = True
+            await self.client.create_edge_table("concept_hierarchy", **ch_kwargs)
+
+            ca_kwargs: Dict[str, Any] = {
+                "from_vertex_table": "concepts",
+                "to_vertex_table": "concepts",
+                "realm": self.realm,
+                "temporal_keys": (),
+                "history": False,
+            }
+            if enable_sig:
+                ca_kwargs["signals"] = True
+            await self.client.create_edge_table("concept_associations", **ca_kwargs)
+
+            ec_kwargs: Dict[str, Any] = {
+                "from_vertex_table": "entities",
+                "to_vertex_table": "concepts",
+                "realm": self.realm,
+                "temporal_keys": (),
+                "history": False,
+            }
+            if enable_sig:
+                ec_kwargs["signals"] = True
+            await self.client.create_edge_table("entity_concepts", **ec_kwargs)
             await self.client.create_edge_table(
                 "relation_concepts",
                 from_vertex_table="relations",
@@ -329,6 +352,9 @@ class RAGGraphStore:
         # on it, so it needs the same index. Expression indexes apply to
         # existing tables, so realms created before this gain it on next start.
         await self.client.create_payload_index("relations", realm=self.realm, key="dormant_since")
+
+        if enable_sig:
+            self.register_default_signal_specs()
         await self._ensure_relation_sources_index()
         # Hierarchy level: numeric expression index matching the numeric cast
         # the level predicate compiles to. Expression indexes apply to
@@ -4292,3 +4318,772 @@ class RAGGraphStore:
             "hierarchy_edges": hier_edges,
             "association_edges": assoc_edges,
         }
+
+    # ------------------------------------------------------------ Signals layer
+
+    def _validated_signal_scope(self) -> str:
+        scope = (self.config.signal_scope or "space").strip().lower() or "space"
+        if scope not in VALID_SIGNAL_SCOPES:
+            raise ValueError(
+                f"Invalid signal_scope {self.config.signal_scope!r}; expected 'space' or 'realm'."
+            )
+        return scope
+
+    def register_default_signal_specs(self) -> Dict[str, SignalSpec]:
+        """Register built-in RAG signal specs (trust, salience, relevance) if not already registered."""
+        scope = self._validated_signal_scope()
+        defaults = build_default_rag_signal_specs(scope=scope)
+        for name, spec in defaults.items():
+            if self.client.get_registered_signal_spec(name) is None:
+                self.client.register_signal_spec(spec)
+        return defaults
+
+    def register_signal_spec(self, spec: SignalSpec) -> SignalSpec:
+        """Register or override a ``SignalSpec`` on the underlying client."""
+        return self.client.register_signal_spec(spec)
+
+    def unregister_signal_spec(self, name: str) -> bool:
+        """Remove a registered ``SignalSpec`` from the underlying client."""
+        return self.client.unregister_signal_spec(name)
+
+    def list_registered_signal_specs(self) -> List[SignalSpec]:
+        """Return all in-memory registered ``SignalSpec`` definitions."""
+        return self.client.list_registered_signal_specs()
+
+    async def save_signal_spec(self, spec: SignalSpec) -> SignalSpec:
+        """Persist a declarative ``SignalSpec`` in PostgreSQL for this realm."""
+        return await self.client.save_signal_spec(spec, realm=self.realm)
+
+    async def get_signal_spec(self, name: str) -> Optional[SignalSpec]:
+        """Load a persisted ``SignalSpec`` from PostgreSQL for this realm."""
+        return await self.client.get_signal_spec(name, realm=self.realm)
+
+    async def list_signal_specs(self) -> List[SignalSpec]:
+        """List all persisted ``SignalSpec`` rows in PostgreSQL for this realm."""
+        return await self.client.list_signal_specs(realm=self.realm)
+
+    async def delete_signal_spec(self, name: str) -> bool:
+        """Delete a persisted ``SignalSpec`` from PostgreSQL for this realm."""
+        return await self.client.delete_signal_spec(name, realm=self.realm)
+
+    async def _resolve_entity_vertex_id(
+        self, entity_id_or_name: Union[str, int], space: Optional[str] = None
+    ) -> str:
+        raw = str(entity_id_or_name).strip()
+        if not raw:
+            raise ValueError("entity_id_or_name must be non-empty.")
+        if raw.isdigit():
+            return raw
+        if "/" in raw and raw.split("/")[-1].isdigit():
+            return raw.split("/")[-1]
+        v = await self.find_entity(raw, space=space or self.space)
+        if v is None:
+            raise ValueError(
+                f"Entity {entity_id_or_name!r} not found in realm {self.realm!r} "
+                f"(space={(space or self.space)!r})."
+            )
+        return str(v.id)
+
+    async def _resolve_concept_vertex_id(
+        self, concept_id_or_name: Union[str, int], space: Optional[str] = None
+    ) -> str:
+        raw = str(concept_id_or_name).strip()
+        if not raw:
+            raise ValueError("concept_id_or_name must be non-empty.")
+        if raw.isdigit():
+            return raw
+        v = await self.resolve_concept(raw, space=space)
+        if v is None:
+            raise ValueError(
+                f"Concept {concept_id_or_name!r} not found in realm {self.realm!r}."
+            )
+        return str(v.id)
+
+    def _effective_rag_policy(
+        self,
+        *,
+        kind: str,
+        signal_name: str,
+        spec: Optional[SignalSpec],
+        policy: Optional[RipplePolicy],
+        now: Optional[datetime],
+    ) -> Optional[RipplePolicy]:
+        """Return explicit policy, spec policy, or a RAG-aware default policy."""
+        if policy is not None:
+            return policy
+        if spec is not None:
+            return None
+        if self.client.get_registered_signal_spec(signal_name) is not None and kind == "entity":
+            return None
+        return build_rag_ripple_policy(
+            kind=kind,
+            scope=self._validated_signal_scope(),
+            now=now,
+        )
+
+    async def emit_entity_signal(
+        self,
+        entity_id_or_name: Union[str, int],
+        signal_name: str,
+        delta: float,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = True,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Emit an additive signal on an entity and ripple across active RAG relations/concepts."""
+        eid = await self._resolve_entity_vertex_id(entity_id_or_name, space=space)
+        eff_pol = self._effective_rag_policy(
+            kind="entity", signal_name=signal_name, spec=spec, policy=policy, now=now
+        )
+        return await self.client.emit_vertex_signal(
+            "entities",
+            self.realm,
+            eid,
+            signal_name,
+            delta,
+            spec=spec,
+            policy=eff_pol,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            space=space,
+            now=now,
+        )
+
+    async def set_entity_signal(
+        self,
+        entity_id_or_name: Union[str, int],
+        signal_name: str,
+        target: float,
+        *,
+        target_is_latent: bool = False,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = True,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Set an entity's direct signal to *target* and ripple the exact delta."""
+        eid = await self._resolve_entity_vertex_id(entity_id_or_name, space=space)
+        eff_pol = self._effective_rag_policy(
+            kind="entity", signal_name=signal_name, spec=spec, policy=policy, now=now
+        )
+        return await self.client.set_vertex_signal(
+            "entities",
+            self.realm,
+            eid,
+            signal_name,
+            target,
+            target_is_latent=target_is_latent,
+            spec=spec,
+            policy=eff_pol,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            space=space,
+            now=now,
+        )
+
+    async def clear_entity_signal(
+        self,
+        entity_id_or_name: Union[str, int],
+        signal_name: str,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = True,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Retract an entity's direct signal to 0 and ripple the exact negative delta."""
+        eid = await self._resolve_entity_vertex_id(entity_id_or_name, space=space)
+        eff_pol = self._effective_rag_policy(
+            kind="entity", signal_name=signal_name, spec=spec, policy=policy, now=now
+        )
+        return await self.client.clear_vertex_signal(
+            "entities",
+            self.realm,
+            eid,
+            signal_name,
+            spec=spec,
+            policy=eff_pol,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            space=space,
+            now=now,
+        )
+
+    async def emit_concept_signal(
+        self,
+        concept_id_or_name: Union[str, int],
+        signal_name: str,
+        delta: float,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = True,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Emit an additive signal on a concept and ripple across hierarchy, associations, and entities."""
+        cid = await self._resolve_concept_vertex_id(concept_id_or_name, space=space)
+        eff_pol = self._effective_rag_policy(
+            kind="concept", signal_name=signal_name, spec=spec, policy=policy, now=now
+        )
+        return await self.client.emit_vertex_signal(
+            "concepts",
+            self.realm,
+            cid,
+            signal_name,
+            delta,
+            spec=spec,
+            policy=eff_pol,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            space=space,
+            now=now,
+        )
+
+    async def set_concept_signal(
+        self,
+        concept_id_or_name: Union[str, int],
+        signal_name: str,
+        target: float,
+        *,
+        target_is_latent: bool = False,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = True,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Set a concept's direct signal to *target* and ripple the exact delta."""
+        cid = await self._resolve_concept_vertex_id(concept_id_or_name, space=space)
+        eff_pol = self._effective_rag_policy(
+            kind="concept", signal_name=signal_name, spec=spec, policy=policy, now=now
+        )
+        return await self.client.set_vertex_signal(
+            "concepts",
+            self.realm,
+            cid,
+            signal_name,
+            target,
+            target_is_latent=target_is_latent,
+            spec=spec,
+            policy=eff_pol,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            space=space,
+            now=now,
+        )
+
+    async def clear_concept_signal(
+        self,
+        concept_id_or_name: Union[str, int],
+        signal_name: str,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = True,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Retract a concept's direct signal to 0 and ripple the exact negative delta."""
+        cid = await self._resolve_concept_vertex_id(concept_id_or_name, space=space)
+        eff_pol = self._effective_rag_policy(
+            kind="concept", signal_name=signal_name, spec=spec, policy=policy, now=now
+        )
+        return await self.client.clear_vertex_signal(
+            "concepts",
+            self.realm,
+            cid,
+            signal_name,
+            spec=spec,
+            policy=eff_pol,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            space=space,
+            now=now,
+        )
+
+    async def emit_document_signal(
+        self,
+        document_id: Union[str, int],
+        signal_name: str,
+        delta: float,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = False,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Emit an additive signal on a document chunk (defaults to ``propagate=False``)."""
+        return await self.client.emit_vertex_signal(
+            "documents",
+            self.realm,
+            str(document_id),
+            signal_name,
+            delta,
+            spec=spec,
+            policy=policy,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            space=space,
+            now=now,
+        )
+
+    async def set_document_signal(
+        self,
+        document_id: Union[str, int],
+        signal_name: str,
+        target: float,
+        *,
+        target_is_latent: bool = False,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = False,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Set a document chunk's direct signal."""
+        return await self.client.set_vertex_signal(
+            "documents",
+            self.realm,
+            str(document_id),
+            signal_name,
+            target,
+            target_is_latent=target_is_latent,
+            spec=spec,
+            policy=policy,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            space=space,
+            now=now,
+        )
+
+    async def clear_document_signal(
+        self,
+        document_id: Union[str, int],
+        signal_name: str,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = False,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Retract a document chunk's direct signal."""
+        return await self.client.clear_vertex_signal(
+            "documents",
+            self.realm,
+            str(document_id),
+            signal_name,
+            spec=spec,
+            policy=policy,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            space=space,
+            now=now,
+        )
+
+    async def emit_relation_signal(
+        self,
+        edge_id: Union[str, int],
+        signal_name: str,
+        delta: float,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = True,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Emit an additive signal on a relation edge and ripple across related relations."""
+        eff_pol = self._effective_rag_policy(
+            kind="entity", signal_name=signal_name, spec=spec, policy=policy, now=now
+        )
+        return await self.client.emit_edge_signal(
+            "relations",
+            self.realm,
+            str(edge_id),
+            signal_name,
+            delta,
+            spec=spec,
+            policy=eff_pol,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            now=now,
+        )
+
+    async def set_relation_signal(
+        self,
+        edge_id: Union[str, int],
+        signal_name: str,
+        target: float,
+        *,
+        target_is_latent: bool = False,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = True,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Set a relation edge's direct signal to *target* and ripple the exact delta."""
+        eff_pol = self._effective_rag_policy(
+            kind="entity", signal_name=signal_name, spec=spec, policy=policy, now=now
+        )
+        return await self.client.set_edge_signal(
+            "relations",
+            self.realm,
+            str(edge_id),
+            signal_name,
+            target,
+            target_is_latent=target_is_latent,
+            spec=spec,
+            policy=eff_pol,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            now=now,
+        )
+
+    async def clear_relation_signal(
+        self,
+        edge_id: Union[str, int],
+        signal_name: str,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = True,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Retract a relation edge's direct signal to 0 and ripple the exact negative delta."""
+        eff_pol = self._effective_rag_policy(
+            kind="entity", signal_name=signal_name, spec=spec, policy=policy, now=now
+        )
+        return await self.client.clear_edge_signal(
+            "relations",
+            self.realm,
+            str(edge_id),
+            signal_name,
+            spec=spec,
+            policy=eff_pol,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            now=now,
+        )
+
+    async def propagate_entity_signals(
+        self,
+        entity_id_or_name: Union[str, int],
+        *,
+        signal_names: Optional[Sequence[str]] = None,
+        policy: Optional[RipplePolicy] = None,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> List[RippleReceipt]:
+        """Push an entity's existing direct signals outward through the current graph."""
+        eid = await self._resolve_entity_vertex_id(entity_id_or_name, space=space)
+        eff_pol = policy or build_rag_ripple_policy(
+            kind="entity", scope=self._validated_signal_scope(), now=now
+        )
+        return await self.client.propagate_vertex_signals(
+            "entities",
+            self.realm,
+            eid,
+            signal_names=signal_names,
+            policy=eff_pol,
+            space=space,
+            now=now,
+        )
+
+    async def propagate_across_relation(
+        self,
+        edge_id: Union[str, int],
+        *,
+        signal_names: Optional[Sequence[str]] = None,
+        policy: Optional[RipplePolicy] = None,
+        direction: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> List[RippleReceipt]:
+        """Push existing direct entity signals across a relation edge."""
+        eff_pol = policy or build_rag_ripple_policy(
+            kind="entity", scope=self._validated_signal_scope(), now=now
+        )
+        return await self.client.propagate_across_edge(
+            "relations",
+            self.realm,
+            str(edge_id),
+            signal_names=signal_names,
+            policy=eff_pol,
+            direction=direction,
+            now=now,
+        )
+
+    async def get_top_entities_by_signal(
+        self,
+        signal_name: str,
+        *,
+        limit: int = 10,
+        min_value: Optional[float] = None,
+        max_value: Optional[float] = None,
+        descending: bool = True,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> List[Tuple[Vertex, float]]:
+        """Rank entities by their continuous-time decayed signal value."""
+        eff_space = space if space is not None else (
+            None if self._validated_signal_scope() == "realm" else self.space
+        )
+        return await self.client.get_top_vertices_by_signal(
+            "entities",
+            self.realm,
+            signal_name,
+            limit=limit,
+            min_value=min_value,
+            max_value=max_value,
+            descending=descending,
+            space=eff_space,
+            now=now,
+        )
+
+    async def get_top_concepts_by_signal(
+        self,
+        signal_name: str,
+        *,
+        limit: int = 10,
+        min_value: Optional[float] = None,
+        max_value: Optional[float] = None,
+        descending: bool = True,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> List[Tuple[Vertex, float]]:
+        """Rank concepts by their continuous-time decayed signal value."""
+        eff_space = self.resolve_concept_space(space) if self._validated_signal_scope() == "space" else None
+        return await self.client.get_top_vertices_by_signal(
+            "concepts",
+            self.realm,
+            signal_name,
+            limit=limit,
+            min_value=min_value,
+            max_value=max_value,
+            descending=descending,
+            space=eff_space,
+            now=now,
+        )
+
+    async def get_top_relations_by_signal(
+        self,
+        signal_name: str,
+        *,
+        limit: int = 10,
+        min_value: Optional[float] = None,
+        max_value: Optional[float] = None,
+        descending: bool = True,
+        from_entity: Optional[Union[str, int]] = None,
+        to_entity: Optional[Union[str, int]] = None,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> List[Tuple[Edge, float]]:
+        """Rank relations by their continuous-time decayed signal value."""
+        eff_space = space if space is not None else (
+            None if self._validated_signal_scope() == "realm" else self.space
+        )
+        fid = (
+            await self._resolve_entity_vertex_id(from_entity, space=space)
+            if from_entity is not None
+            else None
+        )
+        tid = (
+            await self._resolve_entity_vertex_id(to_entity, space=space)
+            if to_entity is not None
+            else None
+        )
+        return await self.client.get_top_edges_by_signal(
+            "relations",
+            self.realm,
+            signal_name,
+            limit=limit,
+            min_value=min_value,
+            max_value=max_value,
+            descending=descending,
+            from_id=fid,
+            to_id=tid,
+            space=eff_space,
+            now=now,
+        )
+
+    async def infer_entity_signal(
+        self,
+        entity_id_or_name: Union[str, int],
+        signal_name: str,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> InferredSignal:
+        """Infer an entity's signal from its direct signal plus active neighborhood."""
+        eid = await self._resolve_entity_vertex_id(entity_id_or_name, space=space)
+        eff_pol = self._effective_rag_policy(
+            kind="entity", signal_name=signal_name, spec=spec, policy=policy, now=now
+        )
+        return await self.client.infer_vertex_signal(
+            "entities",
+            self.realm,
+            eid,
+            signal_name,
+            spec=spec,
+            policy=eff_pol,
+            space=space,
+            now=now,
+        )
+
+    async def infer_entity_signals(
+        self,
+        entity_id_or_name: Union[str, int],
+        *,
+        signal_names: Optional[Sequence[str]] = None,
+        policy: Optional[RipplePolicy] = None,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, InferredSignal]:
+        """Infer all (or selected) property signals on an entity from its neighborhood."""
+        eid = await self._resolve_entity_vertex_id(entity_id_or_name, space=space)
+        eff_pol = policy or build_rag_ripple_policy(
+            kind="entity", scope=self._validated_signal_scope(), now=now
+        )
+        return await self.client.infer_vertex_signals(
+            "entities",
+            self.realm,
+            eid,
+            signal_names=signal_names,
+            policy=eff_pol,
+            space=space,
+            now=now,
+        )
+
+    async def infer_relation_signal(
+        self,
+        from_entity: Union[str, int],
+        to_entity: Union[str, int],
+        signal_name: str,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> InferredSignal:
+        """Infer a signal between two entities even when no direct relation exists."""
+        fid = await self._resolve_entity_vertex_id(from_entity, space=space)
+        tid = await self._resolve_entity_vertex_id(to_entity, space=space)
+        eff_pol = self._effective_rag_policy(
+            kind="entity", signal_name=signal_name, spec=spec, policy=policy, now=now
+        )
+        return await self.client.infer_edge_signal(
+            "relations",
+            self.realm,
+            fid,
+            tid,
+            signal_name,
+            spec=spec,
+            policy=eff_pol,
+            space=space,
+            now=now,
+        )
+
+    async def infer_relations_for_entity(
+        self,
+        from_entity: Union[str, int],
+        signal_name: str,
+        *,
+        limit: int = 10,
+        exclude_existing: bool = True,
+        min_value: Optional[float] = None,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> List[InferredSignal]:
+        """Recommend top target entities for *from_entity* by inferring relation signals."""
+        fid = await self._resolve_entity_vertex_id(from_entity, space=space)
+        eff_pol = self._effective_rag_policy(
+            kind="entity", signal_name=signal_name, spec=spec, policy=policy, now=now
+        )
+        return await self.client.infer_edge_signals_for_vertex(
+            "relations",
+            self.realm,
+            fid,
+            signal_name,
+            limit=limit,
+            exclude_existing=exclude_existing,
+            min_value=min_value,
+            spec=spec,
+            policy=eff_pol,
+            space=space,
+            now=now,
+        )
+
+    async def get_signals_by_ids(
+        self,
+        table_name: str,
+        ids: Sequence[Union[str, int]],
+        *,
+        is_edge: bool = False,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Batch-fetch raw ``signals`` dicts for vertex or edge IDs (returns empty if disabled)."""
+        clean_ids = [str(i) for i in ids if i is not None]
+        if not clean_ids:
+            return {}
+        if is_edge:
+            rows = await self.client.get_edges_by_ids(
+                table_name,
+                self.realm,
+                clean_ids,
+                include_embedding=False,
+                include_signals=True,
+            )
+        else:
+            rows = await self.client.get_vertices_by_ids(
+                table_name,
+                self.realm,
+                clean_ids,
+                include_embedding=False,
+                include_signals=True,
+            )
+        return {str(r.id): r.signals for r in rows if r.signals}

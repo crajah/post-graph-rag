@@ -71,6 +71,27 @@ from post_graph_rag.models import (
 from post_graph_rag.ontology import OntologyApplier, OntologyAuditor, OntologyDiscoverer
 from post_graph_rag.reporting import CommunityReport, CommunityReporter, Finding
 from post_graph_rag.retention import RetentionReport
+from post_graph_rag.signals import (
+    DEFAULT_CONCEPT_RIPPLE_EDGES,
+    DEFAULT_ENTITY_RIPPLE_EDGES,
+    DEFAULT_RELATION_BRIDGE_EDGES,
+    RELEVANCE_HALF_LIFE_SECONDS,
+    SALIENCE_HALF_LIFE_SECONDS,
+    SIGNAL_EDGE_TABLES,
+    SIGNAL_VERTEX_TABLES,
+    TRUST_HALF_LIFE_SECONDS,
+    InferredSignal,
+    RipplePolicy,
+    RippleReceipt,
+    SignalReading,
+    SignalSpec,
+    build_default_rag_signal_specs,
+    build_rag_ripple_policy,
+    evaluate_signal_map,
+    format_signal_tag,
+    make_rag_attenuation_metric,
+    modulate_score,
+)
 
 __version__ = "1.24.0"
 __all__ = [
@@ -146,5 +167,24 @@ __all__ = [
     "ExtractionResult",
     "normalise_predicate",
     "RAGGraphStore",
-    "GraphRAG"
+    "GraphRAG",
+    "DEFAULT_ENTITY_RIPPLE_EDGES",
+    "DEFAULT_CONCEPT_RIPPLE_EDGES",
+    "DEFAULT_RELATION_BRIDGE_EDGES",
+    "SIGNAL_VERTEX_TABLES",
+    "SIGNAL_EDGE_TABLES",
+    "TRUST_HALF_LIFE_SECONDS",
+    "SALIENCE_HALF_LIFE_SECONDS",
+    "RELEVANCE_HALF_LIFE_SECONDS",
+    "SignalReading",
+    "RipplePolicy",
+    "SignalSpec",
+    "RippleReceipt",
+    "InferredSignal",
+    "build_default_rag_signal_specs",
+    "build_rag_ripple_policy",
+    "make_rag_attenuation_metric",
+    "modulate_score",
+    "evaluate_signal_map",
+    "format_signal_tag",
 ]

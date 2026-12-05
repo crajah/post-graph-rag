@@ -39,6 +39,10 @@ EXPECTED_TOOLS = {
     "discover_ontology",
     "apply_ontology",
     "audit_ontology",
+    "emit_signal",
+    "clear_signal",
+    "get_top_by_signal",
+    "infer_signals",
 }
 
 EXPECTED_RESOURCES = {
@@ -47,6 +51,7 @@ EXPECTED_RESOURCES = {
     "memory://communities",
     "memory://concepts",
     "memory://ontology",
+    "memory://signals",
 }
 
 EXPECTED_PROMPTS = {
