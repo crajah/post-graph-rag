@@ -3,6 +3,36 @@
 Releases before 1.13.0 are recorded in the git history and in the GitHub
 releases page; this file starts where the first entry was written.
 
+## 1.24.0
+
+### Added
+
+- **Unified Automatic Ontology Discovery, Governance & Auditing (`crajah/post-graph-rag#12`, PR #13)**:
+  PostgreSQL-persisted (`ontology_specs` versioned vertex table via `post-graph`, auto-loaded on
+  `initialize()`, scoped by `concept_scope`) ontology discovery, promotion, reconciliation, and
+  auditing layer built on top of the Concept Overlay.
+- **Models & Config:** exported `ConceptSlot` (stored on `Concept.slots`), `disjoint_with` on
+  `concept_associations`, `PredicateSignature`, `OntologySpec`, `OntologyProposal`, typed
+  proposal classes (`FunctionalPredicateProposal`, `PredicateAliasProposal`,
+  `ExclusiveGroupProposal`, `PredicateSignatureProposal`, `ConceptMergeProposal`,
+  `SubConceptProposal`, `ConceptSplitProposal`, `DisjointnessProposal`, `SlotProposal`,
+  `ReconciliationPreview`), `OntologyAuditReport`, `SlotGap`, `SignatureViolation`,
+  `DisjointnessViolation`, `AuditFinding`, `OntologyCoverageSummary`, `OntologyDiscoverer`,
+  `OntologyApplier`, and `OntologyAuditor`, plus `RAGConfig` knobs (`ontology_guide_extraction`,
+  `ontology_min_confidence`, `ontology_merge_overlap_threshold`, `ontology_split_min_items`,
+  `ontology_slot_min_fill_rate`).
+- **Hybrid discovery & governance:** `GraphRAG.discover_ontology(..., auto_apply="none" | "safe" | "all")`
+  and `GraphRAG.apply_ontology(..., reconcile_existing=False)` with dry-run supersession impact
+  previews, opt-in retroactive reconciliation via `mark_superseded()`, `locked=True` merge safety,
+  automatic activation of promoted deterministic rules, and opt-in `ontology_guide_extraction=True`.
+- **Full structural + LLM auditing:** `GraphRAG.audit_ontology(..., include_llm_analysis=True)`
+  reports instance-level and concept-level slot gaps, domain/range signature violations (with
+  `is_a` ancestor inheritance), disjointness violations, coverage scores, and LLM-generated
+  remediation findings and follow-up questions.
+- **MCP Phase 2 exposure (`post-graph-rag-mcp`):** added `get_ontology`, `discover_ontology`,
+  `apply_ontology`, `audit_ontology` (zero-key structural default when `OPENAI_API_KEY` is unset),
+  `ConceptInput.slots`, and `memory://ontology` resource.
+
 ## 1.23.0
 
 ### Added
