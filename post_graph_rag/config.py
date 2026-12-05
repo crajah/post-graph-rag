@@ -68,6 +68,9 @@ class RAGConfig:
     community_model: Optional[str] = field(
         default_factory=lambda: _env("RAG_COMMUNITY_MODEL", "") or None
     )
+    concept_model: Optional[str] = field(
+        default_factory=lambda: _env("RAG_CONCEPT_MODEL", "") or None
+    )
     auxiliary_model: Optional[str] = field(
         default_factory=lambda: _env("RAG_AUXILIARY_MODEL", "") or None
     )
@@ -524,9 +527,43 @@ class RAGConfig:
     on_wire_bytes: Optional[Callable[..., None]] = field(default=None, repr=False, compare=False)
     track_wire_bytes: bool = False
 
+    # Semantic concept overlay settings. Concepts are strictly additive and
+    # opt-in at retrieval time until paired benchmarks validate enabling by default.
+    concept_scope: str = field(
+        default_factory=lambda: _env("RAG_CONCEPT_SCOPE", "space").strip().lower() or "space"
+    )
+    use_concepts: bool = field(
+        default_factory=lambda: _env("RAG_USE_CONCEPTS", "0").lower() in ("1", "true", "yes")
+    )
+    auto_ground_on_index: bool = field(
+        default_factory=lambda: _env("RAG_AUTO_GROUND_ON_INDEX", "0").lower() in ("1", "true", "yes")
+    )
+    concept_min_confidence: float = field(
+        default_factory=lambda: float(_env("RAG_CONCEPT_MIN_CONFIDENCE", "0.6"))
+    )
+    concept_min_evidence: int = field(
+        default_factory=lambda: int(_env("RAG_CONCEPT_MIN_EVIDENCE", "2"))
+    )
+    concept_dedup_threshold: float = field(
+        default_factory=lambda: float(_env("RAG_CONCEPT_DEDUP_THRESHOLD", "0.88"))
+    )
+    concept_cluster_threshold: float = field(
+        default_factory=lambda: float(_env("RAG_CONCEPT_CLUSTER_THRESHOLD", "0.72"))
+    )
+    concept_max_depth: int = field(
+        default_factory=lambda: int(_env("RAG_CONCEPT_MAX_DEPTH", "3"))
+    )
+    max_concepts: int = field(
+        default_factory=lambda: int(_env("RAG_MAX_CONCEPTS", "100"))
+    )
+    concept_candidate_k: int = field(
+        default_factory=lambda: int(_env("RAG_CONCEPT_CANDIDATE_K", "6"))
+    )
+
     def __post_init__(self) -> None:
         _validate_sync_callback(self.on_usage, "on_usage")
         _validate_sync_callback(self.on_wire_bytes, "on_wire_bytes")
+        self.concept_scope = (self.concept_scope or "space").strip().lower() or "space"
 
     # Which config field serves which LLM call. Grouped by shared profile
     # rather than by call site: extraction, gleaning and contradiction
@@ -536,6 +573,7 @@ class RAGConfig:
     MODEL_ROLES = {
         "extraction": "extraction_model",
         "community": "community_model",
+        "concept": "concept_model",
         "auxiliary": "auxiliary_model",
         "synthesis": "synthesis_model",
     }
@@ -545,6 +583,9 @@ class RAGConfig:
 
         ``role=None`` returns ``model``, which is what an uninstrumented caller
         gets and what every caller got before roles existed.
+
+        ``role="concept"`` falls back to ``community_model`` and then ``model``
+        when ``concept_model`` is unset.
 
         An unknown role raises rather than silently falling back: a typo at a
         call site would otherwise route that role to the default model for ever
@@ -559,5 +600,7 @@ class RAGConfig:
                 f"Unknown model role {role!r}. "
                 f"Known roles: {', '.join(sorted(self.MODEL_ROLES))}."
             ) from None
+        if role == "concept":
+            return self.concept_model or self.community_model or self.model
         return getattr(self, attr) or self.model
 

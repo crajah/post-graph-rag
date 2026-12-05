@@ -1,7 +1,16 @@
-"""Data models for post-graph-rag including DocumentMetadata, QueryParam, and KeywordResult."""
+"""Data models for post-graph-rag including DocumentMetadata, QueryParam, KeywordResult, and Concept types."""
 import hashlib
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
+
+from pydantic import BaseModel, Field
+
+CONCEPT_HIERARCHY_RELATIONS = ("is_a", "part_of")
+CONCEPT_ASSOCIATION_RELATIONS = ("contrasts_with", "depends_on", "relates_to")
+ENTITY_CONCEPT_RELATIONS = ("instance_of", "exemplifies", "implements")
+RELATION_CONCEPT_RELATIONS = ("supports", "contradicts")
+COMMUNITY_CONCEPT_RELATIONS = ("covers",)
+CONCEPT_REALM_SPACE = "__concepts_realm__"
 
 
 @dataclass
@@ -156,6 +165,9 @@ class QueryParam:
     conversation_history: List[Dict[str, str]] = field(default_factory=list) # Multi-turn chat history
     hl_keywords: List[str] = field(default_factory=list) # Custom high-level search terms
     ll_keywords: List[str] = field(default_factory=list) # Custom low-level search terms
+    use_concepts: Optional[bool] = None         # Enable semantic concept overlay retrieval (None = config.use_concepts)
+    max_concept_tokens: Optional[int] = None    # Optional token budget for the Concepts prompt section
+    concept_max_depth: Optional[int] = None     # Max downward DAG depth from matched concepts (None = config default)
 
 
 @dataclass
@@ -206,3 +218,123 @@ class DocumentStats:
             "first_indexed_at": self.first_indexed_at,
             "last_indexed_at": self.last_indexed_at,
         }
+
+
+class ConceptClaim(BaseModel):
+    """Evidence-backed claim synthesized for a Concept dossier."""
+
+    claim: str = Field(..., description="Concrete factual takeaway grounded in linked evidence.")
+    evidence_ids: List[str] = Field(
+        default_factory=list,
+        description="Entity or relation IDs backing this claim.",
+    )
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+
+
+class ConceptTension(BaseModel):
+    """Explicit contradiction, negation, or opposing viewpoint under a Concept."""
+
+    summary: str = Field(..., description="Short summary of the contradiction or tension.")
+    supporting_ids: List[str] = Field(
+        default_factory=list,
+        description="IDs of supporting claims or entities.",
+    )
+    contradicting_ids: List[str] = Field(
+        default_factory=list,
+        description="IDs of contradicting or negated claims or entities.",
+    )
+
+
+class ConceptDossier(BaseModel):
+    """Opt-in corpus-grounded synthesis for a Concept vertex."""
+
+    summary: str = Field(default="", description="Corpus-grounded synthesis of this concept.")
+    key_claims: List[ConceptClaim] = Field(default_factory=list)
+    tensions: List[ConceptTension] = Field(default_factory=list)
+    temporal_evolution: str = Field(
+        default="",
+        description="How facts or stance under this concept shifted across validity and supersession chains.",
+    )
+    attributes: Dict[str, Any] = Field(default_factory=dict)
+
+
+class ConceptTelemetry(BaseModel):
+    """Deterministic, zero-LLM-cost graph metrics computed from linked evidence."""
+
+    entity_count: int = 0
+    active_relation_count: int = 0
+    negated_relation_count: int = 0
+    superseded_relation_count: int = 0
+    community_count: int = 0
+    document_count: int = 0
+    earliest_valid: Optional[str] = None
+    latest_valid: Optional[str] = None
+    salience: float = 0.0
+
+
+class Concept(BaseModel):
+    """Three-layer semantic Concept node stored in the ``concepts`` vertex table."""
+
+    id: Optional[str] = None
+    name: str = Field(..., description="Canonical concept name.")
+    aliases: List[str] = Field(default_factory=list)
+    kind: str = Field(
+        default="taxonomic",
+        description="Semantic category (e.g. taxonomic, thematic, mechanism, risk, metric).",
+    )
+    definition: str = Field(
+        default="",
+        description="Domain definition independent of any single chunk.",
+    )
+    scope_in: str = Field(
+        default="",
+        description="Inclusion rules describing what qualifies under this concept.",
+    )
+    scope_out: str = Field(
+        default="",
+        description="Exclusion rules describing what does not qualify under this concept.",
+    )
+    origin: str = Field(
+        default="seeded",
+        description="Provenance of this concept: seeded, induced, or merged.",
+    )
+    locked: bool = Field(
+        default=False,
+        description="When True, induction never overwrites definition, scope, or kind.",
+    )
+    depth: int = 0
+    dirty: bool = True
+    synthesized_at: Optional[str] = None
+    dormant_since: Optional[str] = None
+    dossier: Optional[ConceptDossier] = None
+    telemetry: ConceptTelemetry = Field(default_factory=ConceptTelemetry)
+    space: Optional[str] = None
+
+
+class ConceptLink(BaseModel):
+    """Typed semantic edge connecting two Concepts (hierarchy or lateral association)."""
+
+    source: str = Field(..., description="Source concept name or ID.")
+    target: str = Field(..., description="Target concept name or ID.")
+    relation_type: str = Field(
+        ...,
+        description="One of is_a, part_of (hierarchical DAG) or contrasts_with, depends_on, relates_to (lateral).",
+    )
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    rationale: str = Field(default="")
+    origin: str = Field(default="seeded")
+
+
+class ConceptGrounding(BaseModel):
+    """Typed grounding edge attaching an entity, relation, or community to a Concept."""
+
+    target_kind: str = Field(..., description="One of entity, relation, or community.")
+    target_id: str = Field(..., description="ID of the base-graph vertex or relation edge.")
+    concept: str = Field(..., description="Target concept name or ID.")
+    relation_type: str = Field(
+        ...,
+        description="Typed grounding stance (e.g. instance_of, exemplifies, implements, supports, contradicts, covers).",
+    )
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    rationale: str = Field(default="")
+    origin: str = Field(default="induced")

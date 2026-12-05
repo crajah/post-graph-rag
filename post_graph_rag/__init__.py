@@ -7,6 +7,7 @@ from post_graph_rag.communities import (
     group_by_community,
     label_propagation,
 )
+from post_graph_rag.concepts import ConceptBuilder, cluster_by_embedding, concept_embed_text
 from post_graph_rag.config import RAGConfig
 from post_graph_rag.deltas import CorpusDelta
 from post_graph_rag.engine import GraphRAG
@@ -27,7 +28,20 @@ from post_graph_rag.extractor import (
 from post_graph_rag.graph_store import RAGGraphStore
 from post_graph_rag.llm import LLMService, RagLlmUsageCallback, RagLlmUsageEvent
 from post_graph_rag.models import (
+    COMMUNITY_CONCEPT_RELATIONS,
+    CONCEPT_ASSOCIATION_RELATIONS,
+    CONCEPT_HIERARCHY_RELATIONS,
+    CONCEPT_REALM_SPACE,
+    ENTITY_CONCEPT_RELATIONS,
+    RELATION_CONCEPT_RELATIONS,
     CommunityCoverage,
+    Concept,
+    ConceptClaim,
+    ConceptDossier,
+    ConceptGrounding,
+    ConceptLink,
+    ConceptTelemetry,
+    ConceptTension,
     DocumentContext,
     DocumentMetadata,
     DocumentStats,
@@ -63,6 +77,22 @@ __all__ = [
     "CommunityReport",
     "CommunityReporter",
     "Finding",
+    "Concept",
+    "ConceptClaim",
+    "ConceptTension",
+    "ConceptDossier",
+    "ConceptTelemetry",
+    "ConceptLink",
+    "ConceptGrounding",
+    "ConceptBuilder",
+    "concept_embed_text",
+    "cluster_by_embedding",
+    "CONCEPT_HIERARCHY_RELATIONS",
+    "CONCEPT_ASSOCIATION_RELATIONS",
+    "ENTITY_CONCEPT_RELATIONS",
+    "RELATION_CONCEPT_RELATIONS",
+    "COMMUNITY_CONCEPT_RELATIONS",
+    "CONCEPT_REALM_SPACE",
     "LLMService",
     "RagLlmUsageEvent",
     "RagLlmUsageCallback",

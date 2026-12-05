@@ -29,12 +29,19 @@ EXPECTED_TOOLS = {
     "ingest_documents",
     "changes_since",
     "configure_memory_rules",
+    "seed_concepts",
+    "ground_to_concept",
+    "build_concepts",
+    "list_concepts",
+    "inspect_concept",
+    "get_concept_hierarchy",
 }
 
 EXPECTED_RESOURCES = {
     "memory://status",
     "memory://rules",
     "memory://communities",
+    "memory://concepts",
 }
 
 EXPECTED_PROMPTS = {
@@ -115,14 +122,14 @@ async def test_full_jsonrpc_client_session_roundtrip_against_live_postgres(
 
                 tools_res = await session.list_tools()
                 tool_names = {t.name for t in tools_res.tools}
-                assert len(tools_res.tools) == 7
+                assert len(tools_res.tools) == len(EXPECTED_TOOLS)
                 assert tool_names == EXPECTED_TOOLS
                 for tool in tools_res.tools:
                     assert tool.description and len(tool.description.strip()) > 10
 
                 resources_res = await session.list_resources()
                 resource_uris = {str(r.uri) for r in resources_res.resources}
-                assert len(resources_res.resources) == 3
+                assert len(resources_res.resources) == len(EXPECTED_RESOURCES)
                 assert resource_uris == EXPECTED_RESOURCES
 
                 prompts_res = await session.list_prompts()
