@@ -35,6 +35,10 @@ EXPECTED_TOOLS = {
     "list_concepts",
     "inspect_concept",
     "get_concept_hierarchy",
+    "get_ontology",
+    "discover_ontology",
+    "apply_ontology",
+    "audit_ontology",
 }
 
 EXPECTED_RESOURCES = {
@@ -42,6 +46,7 @@ EXPECTED_RESOURCES = {
     "memory://rules",
     "memory://communities",
     "memory://concepts",
+    "memory://ontology",
 }
 
 EXPECTED_PROMPTS = {
