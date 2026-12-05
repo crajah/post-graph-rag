@@ -580,10 +580,49 @@ class RAGConfig:
         default_factory=lambda: float(_env("RAG_ONTOLOGY_SLOT_MIN_FILL_RATE", "0.50"))
     )
 
+    # Opt-in Signals layer over post-graph>=1.19.0. All flags default to False
+    # so existing deployments see zero schema changes, zero extra queries, and
+    # identical retrieval behavior unless opted in.
+    enable_signals: bool = field(
+        default_factory=lambda: _env("RAG_ENABLE_SIGNALS", "0").lower() in ("1", "true", "yes")
+    )
+    signal_scope: str = field(
+        default_factory=lambda: _env("RAG_SIGNAL_SCOPE", "space").strip().lower() or "space"
+    )
+    use_signals_in_retrieval: bool = field(
+        default_factory=lambda: _env("RAG_USE_SIGNALS_IN_RETRIEVAL", "0").lower()
+        in ("1", "true", "yes")
+    )
+    retrieval_signal_channel: str = field(
+        default_factory=lambda: _env("RAG_RETRIEVAL_SIGNAL_CHANNEL", "trust").strip() or "trust"
+    )
+    retrieval_signal_weight: float = field(
+        default_factory=lambda: float(_env("RAG_RETRIEVAL_SIGNAL_WEIGHT", "0.25"))
+    )
+    retrieval_min_signal: Optional[float] = field(
+        default_factory=lambda: (
+            float(_env("RAG_RETRIEVAL_MIN_SIGNAL", ""))
+            if _env("RAG_RETRIEVAL_MIN_SIGNAL", "").strip()
+            else None
+        )
+    )
+    include_signals_in_context: bool = field(
+        default_factory=lambda: _env("RAG_INCLUDE_SIGNALS_IN_CONTEXT", "0").lower()
+        in ("1", "true", "yes")
+    )
+    auto_reinforce_salience: bool = field(
+        default_factory=lambda: _env("RAG_AUTO_REINFORCE_SALIENCE", "0").lower()
+        in ("1", "true", "yes")
+    )
+    auto_reinforce_salience_delta: float = field(
+        default_factory=lambda: float(_env("RAG_AUTO_REINFORCE_SALIENCE_DELTA", "0.15"))
+    )
+
     def __post_init__(self) -> None:
         _validate_sync_callback(self.on_usage, "on_usage")
         _validate_sync_callback(self.on_wire_bytes, "on_wire_bytes")
         self.concept_scope = (self.concept_scope or "space").strip().lower() or "space"
+        self.signal_scope = (self.signal_scope or "space").strip().lower() or "space"
 
     # Which config field serves which LLM call. Grouped by shared profile
     # rather than by call site: extraction, gleaning and contradiction

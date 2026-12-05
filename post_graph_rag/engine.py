@@ -6,7 +6,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
-from post_graph import Vertex, WireBytesCallback
+from post_graph import Edge, Vertex, WireBytesCallback, evaluate_signal_channel
 
 from post_graph_rag.chunking import make_paragraph_chunker
 from post_graph_rag.communities import default_detector, group_by_community
@@ -38,6 +38,15 @@ from post_graph_rag.models import (
 )
 from post_graph_rag.ontology import OntologyApplier, OntologyAuditor, OntologyDiscoverer
 from post_graph_rag.reporting import CommunityReporter, report_to_text
+from post_graph_rag.signals import (
+    InferredSignal,
+    RipplePolicy,
+    RippleReceipt,
+    SignalSpec,
+    evaluate_signal_map,
+    format_signal_tag,
+    modulate_score,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2084,6 +2093,100 @@ class GraphRAG:
         if self.config.mmr_enabled:
             graph_triples = self._apply_mmr(graph_triples, self.config.mmr_lambda)
 
+        # Opt-in signal-aware retrieval reranking, filtering, and context annotations.
+        # Completely bypassed (zero extra queries) unless enabled in config or QueryParam.
+        signal_rerank_active = bool(
+            p.signal_channel
+            or p.min_signal is not None
+            or self.config.use_signals_in_retrieval
+        )
+        include_sig_ctx = (
+            p.include_signals_in_context
+            if p.include_signals_in_context is not None
+            else self.config.include_signals_in_context
+        )
+        ent_sig_map: Dict[str, Dict[str, Any]] = {}
+        rel_sig_map: Dict[str, Dict[str, Any]] = {}
+        con_sig_map: Dict[str, Dict[str, Any]] = {}
+        sig_now = datetime.now(timezone.utc)
+
+        if signal_rerank_active or include_sig_ctx:
+            ent_ids = [str(v.id) for v, _ in similar_entities]
+            for tr in graph_triples:
+                if tr.get("src_key") is not None:
+                    ent_ids.append(str(tr["src_key"]))
+                if tr.get("tgt_key") is not None:
+                    ent_ids.append(str(tr["tgt_key"]))
+            rel_ids = [str(tr["edge_id"]) for tr in graph_triples if tr.get("edge_id") is not None]
+            con_ids = [
+                str(c["concept_id"]) for c in concepts_data if c.get("concept_id") is not None
+            ]
+            ent_sig_map = await self.store.get_signals_by_ids("entities", ent_ids)
+            rel_sig_map = await self.store.get_signals_by_ids("relations", rel_ids, is_edge=True)
+            con_sig_map = await self.store.get_signals_by_ids("concepts", con_ids)
+
+        if signal_rerank_active:
+            sig_channel = p.signal_channel or self.config.retrieval_signal_channel
+            sig_weight = (
+                p.signal_weight
+                if p.signal_weight is not None
+                else self.config.retrieval_signal_weight
+            )
+            sig_min = (
+                p.min_signal if p.min_signal is not None else self.config.retrieval_min_signal
+            )
+
+            def _ch_val(raw_sig: Optional[Dict[str, Any]]) -> float:
+                if not raw_sig or sig_channel not in raw_sig:
+                    return 0.0
+                return evaluate_signal_channel(raw_sig, sig_channel, now=sig_now).value
+
+            if similar_entities:
+                scored_entities = []
+                for idx, (v, dist) in enumerate(similar_entities):
+                    sv = _ch_val(ent_sig_map.get(str(v.id)))
+                    if sig_min is not None and sv < sig_min:
+                        continue
+                    base = max(1e-6, 1.0 - float(dist))
+                    scored_entities.append((modulate_score(base, sv, sig_weight), -idx, v, dist))
+                scored_entities.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                similar_entities = [(v, dist) for _, _, v, dist in scored_entities]
+
+            if graph_triples:
+                scored_triples = []
+                for idx, tr in enumerate(graph_triples):
+                    eid = str(tr["edge_id"]) if tr.get("edge_id") is not None else ""
+                    edge_raw = rel_sig_map.get(eid)
+                    if edge_raw and sig_channel in edge_raw:
+                        sv = _ch_val(edge_raw)
+                    else:
+                        # Fall back to mean endpoint entity signal when edge has none.
+                        ep_vals = []
+                        for k in ("src_key", "tgt_key"):
+                            if tr.get(k) is not None:
+                                eraw = ent_sig_map.get(str(tr[k]))
+                                if eraw and sig_channel in eraw:
+                                    ep_vals.append(_ch_val(eraw))
+                        sv = sum(ep_vals) / len(ep_vals) if ep_vals else 0.0
+                    if sig_min is not None and sv < sig_min:
+                        continue
+                    base = 1.0 / (1.0 + idx)
+                    scored_triples.append((modulate_score(base, sv, sig_weight), -idx, tr))
+                scored_triples.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                graph_triples = [tr for _, _, tr in scored_triples]
+
+            if concepts_data:
+                scored_concepts = []
+                for idx, c in enumerate(concepts_data):
+                    cid = str(c["concept_id"]) if c.get("concept_id") is not None else ""
+                    sv = _ch_val(con_sig_map.get(cid))
+                    if sig_min is not None and sv < sig_min:
+                        continue
+                    base = 1.0 / (1.0 + idx)
+                    scored_concepts.append((modulate_score(base, sv, sig_weight), -idx, c))
+                scored_concepts.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                concepts_data = [c for _, _, c in scored_concepts]
+
         if p.as_believed_at:
             # Belief time governs the document channel too. Filtering only the
             # relations left post-watermark text in the answer, so "what did we
@@ -2095,11 +2198,30 @@ class GraphRAG:
                 similar_docs = [(v, d) for v, d in similar_docs
                                 if _created_at_or_before(v, cutoff)]
 
-        formatted_entities = [{
-            "entity_name": v.payload.get("name"),
-            "entity_type": v.payload.get("type"),
-            "description": v.payload.get("description")
-        } for v, _dist in similar_entities]
+        formatted_entities = []
+        for v, _dist in similar_entities:
+            item: Dict[str, Any] = {
+                "entity_name": v.payload.get("name"),
+                "entity_type": v.payload.get("type"),
+                "description": v.payload.get("description"),
+            }
+            if include_sig_ctx:
+                sm = evaluate_signal_map(ent_sig_map.get(str(v.id)), now=sig_now)
+                if sm:
+                    item["signals"] = sm
+            formatted_entities.append(item)
+
+        if include_sig_ctx:
+            for tr in graph_triples:
+                eid = str(tr["edge_id"]) if tr.get("edge_id") is not None else ""
+                sm = evaluate_signal_map(rel_sig_map.get(eid), now=sig_now)
+                if sm:
+                    tr["signals"] = sm
+            for c in concepts_data:
+                cid = str(c["concept_id"]) if c.get("concept_id") is not None else ""
+                sm = evaluate_signal_map(con_sig_map.get(cid), now=sig_now)
+                if sm:
+                    c["signals"] = sm
 
         formatted_chunks = [{
             "chunk_id": v.id,
@@ -2111,6 +2233,24 @@ class GraphRAG:
             "reference_id": f"[{idx + 1}]",
             "document": v.payload.get("document") or f"Doc Chunk {v.id}"
         } for idx, (v, _dist) in enumerate(similar_docs)]
+
+        if (
+            self.config.enable_signals
+            and self.config.auto_reinforce_salience
+            and similar_entities
+        ):
+            for v, _ in similar_entities[: p.top_k]:
+                try:
+                    await self.store.emit_entity_signal(
+                        str(v.id),
+                        "salience",
+                        self.config.auto_reinforce_salience_delta,
+                        propagate=False,
+                        space=p.space,
+                        now=sig_now,
+                    )
+                except Exception as exc:
+                    logger.debug("auto_reinforce_salience skipped for entity %s: %s", v.id, exc)
 
         if self.config.record_retrieval_events:
             await self.store.record_retrieval_event(
@@ -2848,7 +2988,8 @@ class GraphRAG:
             for idx, chunk in enumerate(data["chunks"])
         ]
         entity_passages = [
-            f"- Entity {e['entity_name']} ({e['entity_type']}): {e['description']}"
+            f"- Entity {e['entity_name']} ({e['entity_type']}){format_signal_tag(e.get('signals'))}: "
+            f"{e['description']}"
             for e in data["entities"]
         ]
         # Negated relations are rendered explicitly. Stored as a positive
@@ -2876,7 +3017,8 @@ class GraphRAG:
 
         triple_passages = [
             f"- ({r['src_id']}) --[{'NOT ' if r.get('negated') else ''}{r['relation_type']}"
-            f" (weight={r['weight']})]--> ({r['tgt_id']}){_validity(r)}: {r['description']}"
+            f" (weight={r['weight']})]--> ({r['tgt_id']}){_validity(r)}"
+            f"{format_signal_tag(r.get('signals'))}: {r['description']}"
             for r in data["relationships"]
         ]
 
@@ -2898,7 +3040,10 @@ class GraphRAG:
 
         concept_passages = []
         for c in data.get("concepts", []):
-            parts = [f"- Concept {c.get('name')} ({c.get('kind')}): {c.get('definition') or ''}".strip()]
+            parts = [
+                f"- Concept {c.get('name')} ({c.get('kind')}){format_signal_tag(c.get('signals'))}: "
+                f"{c.get('definition') or ''}".strip()
+            ]
             if c.get("scope_in"):
                 parts.append(f"  Scope: {c['scope_in']}")
             if c.get("parents"):
@@ -3001,3 +3146,555 @@ Reference Document List:
             "retrieved_concepts": [c["name"] for c in data.get("concepts", [])],
             "references": data["references"]
         }
+
+    # ------------------------------------------------------------ Signals API
+
+    def register_signal_spec(self, spec: SignalSpec) -> SignalSpec:
+        """Register or override a ``SignalSpec`` on the underlying client."""
+        return self.store.register_signal_spec(spec)
+
+    def unregister_signal_spec(self, name: str) -> bool:
+        """Remove an in-memory ``SignalSpec``."""
+        return self.store.unregister_signal_spec(name)
+
+    def list_registered_signal_specs(self) -> List[SignalSpec]:
+        """List all in-memory registered ``SignalSpec`` definitions."""
+        return self.store.list_registered_signal_specs()
+
+    async def save_signal_spec(self, spec: SignalSpec) -> SignalSpec:
+        """Persist a declarative ``SignalSpec`` in PostgreSQL for this realm."""
+        return await self.store.save_signal_spec(spec)
+
+    async def get_signal_spec(self, name: str) -> Optional[SignalSpec]:
+        """Load a persisted ``SignalSpec`` from PostgreSQL."""
+        return await self.store.get_signal_spec(name)
+
+    async def list_signal_specs(self) -> List[SignalSpec]:
+        """List all persisted ``SignalSpec`` definitions in PostgreSQL."""
+        return await self.store.list_signal_specs()
+
+    async def delete_signal_spec(self, name: str) -> bool:
+        """Delete a persisted ``SignalSpec`` from PostgreSQL."""
+        return await self.store.delete_signal_spec(name)
+
+    async def emit_entity_signal(
+        self,
+        entity_id_or_name: Union[str, int],
+        signal_name: str,
+        delta: float,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = True,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Emit an additive signal on an entity and ripple across active RAG edges."""
+        return await self.store.emit_entity_signal(
+            entity_id_or_name,
+            signal_name,
+            delta,
+            spec=spec,
+            policy=policy,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            space=space,
+            now=now,
+        )
+
+    async def set_entity_signal(
+        self,
+        entity_id_or_name: Union[str, int],
+        signal_name: str,
+        target: float,
+        *,
+        target_is_latent: bool = False,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = True,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Set an entity's direct signal to *target* and ripple the exact delta."""
+        return await self.store.set_entity_signal(
+            entity_id_or_name,
+            signal_name,
+            target,
+            target_is_latent=target_is_latent,
+            spec=spec,
+            policy=policy,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            space=space,
+            now=now,
+        )
+
+    async def clear_entity_signal(
+        self,
+        entity_id_or_name: Union[str, int],
+        signal_name: str,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = True,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Retract an entity's direct signal to 0 and ripple the exact negative delta."""
+        return await self.store.clear_entity_signal(
+            entity_id_or_name,
+            signal_name,
+            spec=spec,
+            policy=policy,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            space=space,
+            now=now,
+        )
+
+    async def emit_concept_signal(
+        self,
+        concept_id_or_name: Union[str, int],
+        signal_name: str,
+        delta: float,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = True,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Emit an additive signal on a concept and ripple across the concept graph."""
+        return await self.store.emit_concept_signal(
+            concept_id_or_name,
+            signal_name,
+            delta,
+            spec=spec,
+            policy=policy,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            space=space,
+            now=now,
+        )
+
+    async def set_concept_signal(
+        self,
+        concept_id_or_name: Union[str, int],
+        signal_name: str,
+        target: float,
+        *,
+        target_is_latent: bool = False,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = True,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Set a concept's direct signal to *target* and ripple the exact delta."""
+        return await self.store.set_concept_signal(
+            concept_id_or_name,
+            signal_name,
+            target,
+            target_is_latent=target_is_latent,
+            spec=spec,
+            policy=policy,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            space=space,
+            now=now,
+        )
+
+    async def clear_concept_signal(
+        self,
+        concept_id_or_name: Union[str, int],
+        signal_name: str,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = True,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Retract a concept's direct signal to 0 and ripple the exact negative delta."""
+        return await self.store.clear_concept_signal(
+            concept_id_or_name,
+            signal_name,
+            spec=spec,
+            policy=policy,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            space=space,
+            now=now,
+        )
+
+    async def emit_document_signal(
+        self,
+        document_id: Union[str, int],
+        signal_name: str,
+        delta: float,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = False,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Emit an additive signal on a document chunk."""
+        return await self.store.emit_document_signal(
+            document_id,
+            signal_name,
+            delta,
+            spec=spec,
+            policy=policy,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            space=space,
+            now=now,
+        )
+
+    async def set_document_signal(
+        self,
+        document_id: Union[str, int],
+        signal_name: str,
+        target: float,
+        *,
+        target_is_latent: bool = False,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = False,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Set a document chunk's direct signal."""
+        return await self.store.set_document_signal(
+            document_id,
+            signal_name,
+            target,
+            target_is_latent=target_is_latent,
+            spec=spec,
+            policy=policy,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            space=space,
+            now=now,
+        )
+
+    async def clear_document_signal(
+        self,
+        document_id: Union[str, int],
+        signal_name: str,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = False,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Retract a document chunk's direct signal."""
+        return await self.store.clear_document_signal(
+            document_id,
+            signal_name,
+            spec=spec,
+            policy=policy,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            space=space,
+            now=now,
+        )
+
+    async def emit_relation_signal(
+        self,
+        edge_id: Union[str, int],
+        signal_name: str,
+        delta: float,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = True,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Emit an additive signal on a relation edge and ripple across related relations."""
+        return await self.store.emit_relation_signal(
+            edge_id,
+            signal_name,
+            delta,
+            spec=spec,
+            policy=policy,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            now=now,
+        )
+
+    async def set_relation_signal(
+        self,
+        edge_id: Union[str, int],
+        signal_name: str,
+        target: float,
+        *,
+        target_is_latent: bool = False,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = True,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Set a relation edge's direct signal and ripple the exact delta."""
+        return await self.store.set_relation_signal(
+            edge_id,
+            signal_name,
+            target,
+            target_is_latent=target_is_latent,
+            spec=spec,
+            policy=policy,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            now=now,
+        )
+
+    async def clear_relation_signal(
+        self,
+        edge_id: Union[str, int],
+        signal_name: str,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = True,
+        now: Optional[datetime] = None,
+    ) -> RippleReceipt:
+        """Retract a relation edge's direct signal and ripple the exact negative delta."""
+        return await self.store.clear_relation_signal(
+            edge_id,
+            signal_name,
+            spec=spec,
+            policy=policy,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            now=now,
+        )
+
+    async def propagate_entity_signals(
+        self,
+        entity_id_or_name: Union[str, int],
+        *,
+        signal_names: Optional[Sequence[str]] = None,
+        policy: Optional[RipplePolicy] = None,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> List[RippleReceipt]:
+        """Push an entity's existing direct signals outward through the graph."""
+        return await self.store.propagate_entity_signals(
+            entity_id_or_name,
+            signal_names=signal_names,
+            policy=policy,
+            space=space,
+            now=now,
+        )
+
+    async def propagate_across_relation(
+        self,
+        edge_id: Union[str, int],
+        *,
+        signal_names: Optional[Sequence[str]] = None,
+        policy: Optional[RipplePolicy] = None,
+        direction: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> List[RippleReceipt]:
+        """Push existing direct entity signals across a relation edge."""
+        return await self.store.propagate_across_relation(
+            edge_id,
+            signal_names=signal_names,
+            policy=policy,
+            direction=direction,
+            now=now,
+        )
+
+    async def get_top_entities_by_signal(
+        self,
+        signal_name: str,
+        *,
+        limit: int = 10,
+        min_value: Optional[float] = None,
+        max_value: Optional[float] = None,
+        descending: bool = True,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> List[Tuple[Vertex, float]]:
+        """Rank entities by continuous-time decayed signal value."""
+        return await self.store.get_top_entities_by_signal(
+            signal_name,
+            limit=limit,
+            min_value=min_value,
+            max_value=max_value,
+            descending=descending,
+            space=space,
+            now=now,
+        )
+
+    async def get_top_concepts_by_signal(
+        self,
+        signal_name: str,
+        *,
+        limit: int = 10,
+        min_value: Optional[float] = None,
+        max_value: Optional[float] = None,
+        descending: bool = True,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> List[Tuple[Vertex, float]]:
+        """Rank concepts by continuous-time decayed signal value."""
+        return await self.store.get_top_concepts_by_signal(
+            signal_name,
+            limit=limit,
+            min_value=min_value,
+            max_value=max_value,
+            descending=descending,
+            space=space,
+            now=now,
+        )
+
+    async def get_top_relations_by_signal(
+        self,
+        signal_name: str,
+        *,
+        limit: int = 10,
+        min_value: Optional[float] = None,
+        max_value: Optional[float] = None,
+        descending: bool = True,
+        from_entity: Optional[Union[str, int]] = None,
+        to_entity: Optional[Union[str, int]] = None,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> List[Tuple[Edge, float]]:
+        """Rank relations by continuous-time decayed signal value."""
+        return await self.store.get_top_relations_by_signal(
+            signal_name,
+            limit=limit,
+            min_value=min_value,
+            max_value=max_value,
+            descending=descending,
+            from_entity=from_entity,
+            to_entity=to_entity,
+            space=space,
+            now=now,
+        )
+
+    async def infer_entity_signal(
+        self,
+        entity_id_or_name: Union[str, int],
+        signal_name: str,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> InferredSignal:
+        """Infer an entity's signal from its direct signal plus active neighborhood."""
+        return await self.store.infer_entity_signal(
+            entity_id_or_name,
+            signal_name,
+            spec=spec,
+            policy=policy,
+            space=space,
+            now=now,
+        )
+
+    async def infer_entity_signals(
+        self,
+        entity_id_or_name: Union[str, int],
+        *,
+        signal_names: Optional[Sequence[str]] = None,
+        policy: Optional[RipplePolicy] = None,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, InferredSignal]:
+        """Infer all (or selected) property signals on an entity."""
+        return await self.store.infer_entity_signals(
+            entity_id_or_name,
+            signal_names=signal_names,
+            policy=policy,
+            space=space,
+            now=now,
+        )
+
+    async def infer_relation_signal(
+        self,
+        from_entity: Union[str, int],
+        to_entity: Union[str, int],
+        signal_name: str,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> InferredSignal:
+        """Infer a signal between two entities even when no direct relation exists."""
+        return await self.store.infer_relation_signal(
+            from_entity,
+            to_entity,
+            signal_name,
+            spec=spec,
+            policy=policy,
+            space=space,
+            now=now,
+        )
+
+    async def infer_relations_for_entity(
+        self,
+        from_entity: Union[str, int],
+        signal_name: str,
+        *,
+        limit: int = 10,
+        exclude_existing: bool = True,
+        min_value: Optional[float] = None,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> List[InferredSignal]:
+        """Recommend top target entities for *from_entity* by inferring relation signals."""
+        return await self.store.infer_relations_for_entity(
+            from_entity,
+            signal_name,
+            limit=limit,
+            exclude_existing=exclude_existing,
+            min_value=min_value,
+            spec=spec,
+            policy=policy,
+            space=space,
+            now=now,
+        )

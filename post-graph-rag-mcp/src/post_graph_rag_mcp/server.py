@@ -1174,6 +1174,264 @@ def create_mcp_server(
         )
         return report.model_dump()
 
+    # --------------------------------------------------------------- signals
+
+    @mcp.tool(
+        name="emit_signal",
+        description=(
+            "Emit an additive real-valued signal (or set/retract a direct signal) on an "
+            "entity, concept, relation, or document so it ripples across connected memory "
+            "with continuous-time exponential decay."
+        ),
+    )
+    async def emit_signal(
+        target_kind: Literal["entity", "concept", "relation", "document"],
+        target_id: str,
+        signal_name: str,
+        delta: float,
+        propagate: bool = True,
+        half_life_seconds: float | None = None,
+        squash: Literal["tanh", "softsign", "clamp"] | None = None,
+        scope: Literal["space", "realm"] | None = None,
+        space: str | None = None,
+    ) -> dict[str, Any]:
+        """Emit an additive signal pulse on a memory entity, concept, relation, or document.
+
+        Requires ``RAG_ENABLE_SIGNALS=1`` (``RAGConfig(enable_signals=True)``) on the active realm.
+        """
+        from post_graph_rag.signals import build_rag_ripple_policy
+
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        eff_policy = (
+            build_rag_ripple_policy(
+                kind="concept" if target_kind == "concept" else "entity",
+                scope=scope,
+            )
+            if scope is not None
+            else None
+        )
+        if target_kind == "entity":
+            receipt = await rag.emit_entity_signal(
+                target_id,
+                signal_name,
+                delta,
+                policy=eff_policy,
+                half_life_seconds=half_life_seconds,
+                squash=squash,
+                propagate=propagate,
+                space=target_space,
+            )
+        elif target_kind == "concept":
+            receipt = await rag.emit_concept_signal(
+                target_id,
+                signal_name,
+                delta,
+                policy=eff_policy,
+                half_life_seconds=half_life_seconds,
+                squash=squash,
+                propagate=propagate,
+                space=target_space,
+            )
+        elif target_kind == "relation":
+            receipt = await rag.emit_relation_signal(
+                target_id,
+                signal_name,
+                delta,
+                policy=eff_policy,
+                half_life_seconds=half_life_seconds,
+                squash=squash,
+                propagate=propagate,
+            )
+        elif target_kind == "document":
+            receipt = await rag.emit_document_signal(
+                target_id,
+                signal_name,
+                delta,
+                policy=eff_policy,
+                half_life_seconds=half_life_seconds,
+                squash=squash,
+                propagate=propagate,
+                space=target_space,
+            )
+        else:
+            raise ValueError(f"Unsupported target_kind: {target_kind!r}")
+        return receipt.to_dict()
+
+    @mcp.tool(
+        name="clear_signal",
+        description=(
+            "Retract a direct signal on an entity, concept, relation, or document to 0.0 "
+            "and ripple the exact negative delta to cancel its remaining propagated influence."
+        ),
+    )
+    async def clear_signal(
+        target_kind: Literal["entity", "concept", "relation", "document"],
+        target_id: str,
+        signal_name: str,
+        propagate: bool = True,
+        space: str | None = None,
+    ) -> dict[str, Any]:
+        """Retract a direct signal channel on a memory node or relation."""
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        if target_kind == "entity":
+            receipt = await rag.clear_entity_signal(
+                target_id, signal_name, propagate=propagate, space=target_space
+            )
+        elif target_kind == "concept":
+            receipt = await rag.clear_concept_signal(
+                target_id, signal_name, propagate=propagate, space=target_space
+            )
+        elif target_kind == "relation":
+            receipt = await rag.clear_relation_signal(
+                target_id, signal_name, propagate=propagate
+            )
+        elif target_kind == "document":
+            receipt = await rag.clear_document_signal(
+                target_id, signal_name, propagate=propagate, space=target_space
+            )
+        else:
+            raise ValueError(f"Unsupported target_kind: {target_kind!r}")
+        return receipt.to_dict()
+
+    @mcp.tool(
+        name="get_top_by_signal",
+        description=(
+            "Rank entities, concepts, or relations in PostgreSQL by their exact "
+            "continuous-time decayed signal value."
+        ),
+    )
+    async def get_top_by_signal(
+        target_kind: Literal["entity", "concept", "relation"],
+        signal_name: str,
+        limit: int = 10,
+        min_value: float | None = None,
+        descending: bool = True,
+        space: str | None = None,
+    ) -> dict[str, Any]:
+        """Return the highest (or lowest) scoring entities, concepts, or relations for *signal_name*."""
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        if target_kind == "entity":
+            rows = await rag.get_top_entities_by_signal(
+                signal_name,
+                limit=limit,
+                min_value=min_value,
+                descending=descending,
+                space=target_space,
+            )
+            items = [
+                {
+                    "id": v.id,
+                    "name": (v.payload or {}).get("name"),
+                    "type": (v.payload or {}).get("type"),
+                    "score": round(score, 6),
+                }
+                for v, score in rows
+            ]
+        elif target_kind == "concept":
+            rows = await rag.get_top_concepts_by_signal(
+                signal_name,
+                limit=limit,
+                min_value=min_value,
+                descending=descending,
+                space=target_space,
+            )
+            items = [
+                {
+                    "id": v.id,
+                    "name": (v.payload or {}).get("name"),
+                    "kind": (v.payload or {}).get("kind"),
+                    "score": round(score, 6),
+                }
+                for v, score in rows
+            ]
+        elif target_kind == "relation":
+            rows = await rag.get_top_relations_by_signal(
+                signal_name,
+                limit=limit,
+                min_value=min_value,
+                descending=descending,
+                space=target_space,
+            )
+            items = [
+                {
+                    "id": e.id,
+                    "from_id": e.from_id,
+                    "to_id": e.to_id,
+                    "relation_type": e.relation_type,
+                    "score": round(score, 6),
+                }
+                for e, score in rows
+            ]
+        else:
+            raise ValueError(f"Unsupported target_kind: {target_kind!r}")
+        return {
+            "target_kind": target_kind,
+            "signal_name": signal_name,
+            "space": target_space,
+            "items": items,
+        }
+
+    @mcp.tool(
+        name="infer_signals",
+        description=(
+            "Infer soft entity property signals from connected neighborhood evidence, or "
+            "predict missing relation signals between entities on read."
+        ),
+    )
+    async def infer_signals(
+        entity_id_or_name: str,
+        signal_name: str | None = None,
+        target_entity: str | None = None,
+        recommend_relations: bool = False,
+        limit: int = 10,
+        space: str | None = None,
+    ) -> dict[str, Any]:
+        """Infer entity signals or predicted relation signals on read.
+
+        - Pass ``entity_id_or_name`` alone to infer all property signals on that entity.
+        - Pass ``entity_id_or_name`` + ``signal_name`` to infer one entity signal.
+        - Pass ``entity_id_or_name`` + ``target_entity`` + ``signal_name`` to infer a relation signal.
+        - Pass ``recommend_relations=True`` + ``signal_name`` to rank recommended target entities.
+        """
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        if recommend_relations:
+            if not signal_name:
+                raise ValueError("signal_name is required when recommend_relations=True.")
+            recs = await rag.infer_relations_for_entity(
+                entity_id_or_name,
+                signal_name,
+                limit=limit,
+                space=target_space,
+            )
+            return {
+                "mode": "recommend_relations",
+                "entity": entity_id_or_name,
+                "signal_name": signal_name,
+                "recommendations": [r.to_dict() for r in recs],
+            }
+        if target_entity is not None:
+            if not signal_name:
+                raise ValueError("signal_name is required when target_entity is provided.")
+            inf = await rag.infer_relation_signal(
+                entity_id_or_name, target_entity, signal_name, space=target_space
+            )
+            return {"mode": "relation", **inf.to_dict()}
+        if signal_name is not None:
+            inf = await rag.infer_entity_signal(
+                entity_id_or_name, signal_name, space=target_space
+            )
+            return {"mode": "entity_single", **inf.to_dict()}
+        all_inf = await rag.infer_entity_signals(entity_id_or_name, space=target_space)
+        return {
+            "mode": "entity_all",
+            "entity": entity_id_or_name,
+            "signals": {k: v.to_dict() for k, v in all_inf.items()},
+        }
+
     # --------------------------------------------------------------- resources
 
     @mcp.resource(
@@ -1274,6 +1532,29 @@ def create_mcp_server(
                 "realm": cfg.realm,
                 "space": cfg.default_space,
                 **spec.model_dump(),
+            },
+            indent=2,
+        )
+
+    @mcp.resource(
+        "memory://signals",
+        name="memory_signals",
+        description="Active registered and persisted SignalSpec definitions and signal configuration for this realm.",
+        mime_type="application/json",
+    )
+    async def resource_memory_signals() -> str:
+        rag = await mgr.get_rag()
+        registered = [s.to_dict() for s in rag.list_registered_signal_specs()]
+        persisted = [s.to_dict() for s in await rag.list_signal_specs()]
+        return json.dumps(
+            {
+                "realm": cfg.realm,
+                "space": cfg.default_space,
+                "enable_signals": bool(rag.config.enable_signals),
+                "signal_scope": rag.config.signal_scope,
+                "use_signals_in_retrieval": bool(rag.config.use_signals_in_retrieval),
+                "registered_specs": registered,
+                "persisted_specs": persisted,
             },
             indent=2,
         )
