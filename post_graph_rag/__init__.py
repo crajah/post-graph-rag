@@ -93,7 +93,7 @@ from post_graph_rag.signals import (
     modulate_score,
 )
 
-__version__ = "1.24.0"
+__version__ = "1.25.0"
 __all__ = [
     "CorpusDelta",
     "RetentionReport",
