@@ -3,6 +3,35 @@
 Releases before 1.13.0 are recorded in the git history and in the GitHub
 releases page; this file starts where the first entry was written.
 
+## 1.23.0
+
+### Added
+
+- **Rich Semantic Concept Overlay (`crajah/post-graph-rag#10`, PR #11)**:
+  strictly additive, pay-for-what-you-use semantic concept layer on top of
+  `post-graph >= 1.18.1` (zero breaking changes to existing indexing or default retrieval).
+- **Three-layer Concept nodes (`concepts` vertex table)** and exported models
+  (`Concept`, `ConceptClaim`, `ConceptTension`, `ConceptDossier`, `ConceptTelemetry`,
+  `ConceptLink`, `ConceptGrounding`, `ConceptBuilder`, `concept_embed_text`,
+  `cluster_by_embedding`): core identity and `scope_in`/`scope_out` boundaries,
+  zero-LLM-cost deterministic telemetry, and opt-in corpus-grounded dossiers.
+- **Typed edge overlay (5 lean edge tables):** `concept_hierarchy` (`is_a`/`part_of`,
+  polyhierarchy DAG enforced acyclic via `check_cycle=True`), `concept_associations`
+  (`contrasts_with`/`depends_on`/`relates_to` with required rationale), `entity_concepts`
+  (`instance_of`/`exemplifies`/`implements`), `relation_concepts` (`supports`/`contradicts`),
+  and auto-refreshed `community_concepts` (`covers`).
+- **3-stage incremental `build_concepts()` + Seed/CRUD API:** cluster-first induction
+  and alias deduplication, vector-shortlisted grounding and DAG wiring, and dirty-only
+  dossier synthesis (`synthesize_dossiers=True`), plus `locked=True` seed protection,
+  `concept_model` role (`concept_model -> community_model -> model`), `auto_ground_on_index`,
+  and configurable `concept_scope` (`"space"` default, `"realm"` optional).
+- **Bi-temporal safe concept-bridged retrieval (`use_concepts=True`):** vector, lexical,
+  downward DAG, lateral association, and 1-hop upward parent retrieval fused via RRF, with
+  automatic suppression of current-state dossiers on `as_of` / `as_believed_at` queries.
+- **MCP Phase 2 exposure (`post-graph-rag-mcp`):** added `seed_concepts`,
+  `ground_to_concept`, `build_concepts`, `list_concepts`, `inspect_concept`,
+  `get_concept_hierarchy`, `memory://concepts`, and `use_concepts` on `recall` / `recall_as_of`.
+
 ## 1.22.0
 
 ### Added

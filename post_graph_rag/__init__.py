@@ -51,7 +51,7 @@ from post_graph_rag.models import (
 from post_graph_rag.reporting import CommunityReport, CommunityReporter, Finding
 from post_graph_rag.retention import RetentionReport
 
-__version__ = "1.22.0"
+__version__ = "1.23.0"
 __all__ = [
     "CorpusDelta",
     "RetentionReport",
