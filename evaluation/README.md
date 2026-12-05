@@ -893,3 +893,78 @@ motivated:
 
 Reproduce with [`longmemeval/ablate_retrieval.py`](longmemeval/ablate_retrieval.py)
 (paired) and `run.py --contradiction`.
+
+## Signals layer evaluation (local Ollama `qwen3:8b`)
+
+Evaluated the opt-in Signals layer (`post-graph==1.19.0`, `post-graph-rag==1.25.0`)
+end-to-end against PostgreSQL 18 and local Ollama (`qwen3:8b` via a zero-copy
+no-think Modelfile alias with `repeat_penalty=1.1`, `temperature=0.2`,
+`num_predict=4096`, plus `nomic-embed-text` 768-d embeddings) at **\$0.00 API cost**.
+All retrieval comparisons are **paired**: each corpus or instance is indexed once
+and every arm reads the identical graph with identical query keywords.
+
+### 1. Core Signals invariants and retrieval modulation (`evaluation/signals_eval.py`)
+
+4 real Wikipedia articles from `evaluation/corpus/` (Ada Lovelace, Charles Babbage,
+Analytical Engine, Difference Engine -> 47 entities, 58 relations, plus 7 entities
+in a separate `isolated` space):
+
+| Experiment | Metric | Observed result | Verdict |
+| :--- | :--- | :--- | :--- |
+| Zero-signal neutrality | Exact rank match (`enable_signals=False` vs `True`, 0 signals) | **100%** entity order, **100%** relation order (4/4 queries) | PASS |
+| Ripple, attenuation, safety | Hop decay, expired edge guard, space isolation, retraction | `0.7616` -> hop-1 `0.4621` (n=9) -> hop-2 `0.2449` (n=19); expired leak `0.0`; `isolated` leak `0`; clear residual `0.0` (28 targets) | PASS |
+| Retrieval modulation | Promoted AE/Lovelace vs demoted Difference Engine | AE top-5 entities `2.50 -> 2.75`; DE top-10 relations `3.50 -> 3.25` | PASS |
+| Cold-start inference | Unlabeled entity inference from 4 unpropagated seeds (`propagate=False`) | **60.0%** coverage (21/35), **76.2%** sign accuracy (AE mean `+0.5357` vs DE `+0.0513`) | PASS |
+| Auto-salience & decay | 5 focused queries + 14-day half-life curve | Top entity `0.6351` -> `+14d: 0.3584` -> `+28d: 0.1853` -> `+42d: 0.0935` (`max_err=0.000000`) | PASS |
+| Negated-edge inversion | `negated=True` on `trust` vs `salience` | `trust`: `+0.4422` (pos hop-1), `-0.4422` (neg hop-1), `-0.2106` (neg hop-2); `salience`: negated edges strictly blocked (`0.0`) | PASS |
+
+### 2. Multi-year SEC 10-K hub-bleed, concepts, and relation freshness (`evaluation/signals_boeing_eval.py`)
+
+Real Boeing 10-K MD&A filings spanning FY2006, FY2020, and FY2024 (`evaluation/sec_boeing/`):
+
+| Evaluation | Observed result |
+| :--- | :--- |
+| Hub-bleed `RipplePolicy` ablation (FY2024 `+1.0` vs FY2006 `-1.0`) | `hops2_degree_damping`: separation gap **`+0.6527`** (`+0.4078` vs `-0.2449`), **`0` (0.0%) cross-era bleed**; `hops2_damp_plus_embedding`: `+0.3951`, `0` bleed |
+| Concept-layer signal propagation (`emit_concept_signal`, `risk_alert=+1.0`) | Propagated up `is_a` (`+0.5154`) and across `relates_to` (`+0.4219`), rippled to **3/3** grounded safety entities (mean `+0.4930`), **`0.0`** leakage to legacy concepts/entities |
+| Relation-level freshness (`filing_freshness`, `propagate=False`) | FY2024 precision in top-3 relations lifted **`1.00 -> 1.67` (+67%)**; persisted `SignalSpec` round-trip **PASS** across fresh client connection |
+
+### 3. Paired LongMemEval `knowledge-update` accuracy (`evaluation/signals_longmemeval_eval.py`)
+
+8 real `knowledge-update` instances from `evaluation/longmemeval/oracle.json`,
+indexed once chronologically with `CONVERSATIONAL_PROMPT` and graded against
+official gold answers with `JUDGE_PROMPT` on local `qwen3:8b`:
+
+| Arm | Correct / Total | Accuracy | Delta vs baseline | Better / Worse / Unchanged |
+| :--- | ---: | ---: | ---: | :--- |
+| `baseline` (`enable_signals=False`) | 6 / 8 | 75.0% | baseline | - |
+| `signals_neutral` (0 signals) | 6 / 8 | 75.0% | +0.0 pts | 0 / 0 / 8 |
+| `signals_recency` (soft modulation, `weight=0.65`) | 5 / 8 | 62.5% | -12.5 pts | 1 / 2 / 5 |
+| **`signals_recency_filtered`** (`weight=0.65`, `min_signal=-0.2`) | **7 / 8** | **87.5%** | **+12.5 pts** | **1 / 0 / 7** |
+
+Finding: on an 8B reader, **hard filtering (`min_signal`) outperforms soft
+reranking alone** (`87.5%` vs `62.5%`). Leaving contradicted earlier-session
+relations in the prompt with negative signal tags still distracted the 8B reader
+on 2 instances, whereas filtering them out eliminated both regressions and flipped
+`0f05491a` (Starbucks Rewards `120` stars) from FAIL to PASS with zero regressions.
+
+### 4. Paired ECT-QA (`WDC`) accuracy (`evaluation/signals_ectqa_eval.py`)
+
+10 real Western Digital (`WDC`) questions (6 answerable + 4 unanswerable) from
+`evaluation/ectqa/local_questions_old.json` over 5 quarterly transcripts
+(`2020-q4`, `2021-q3`, `2022-q1..q3`), scored with official `numeric_f1 >= 0.60`,
+`period_f1 >= 0.60`, and unanswerable refusal rules:
+
+| Arm | Overall | Answerable | Unanswerable | Better / Worse / Unchanged vs baseline |
+| :--- | ---: | ---: | ---: | :--- |
+| `baseline` (`enable_signals=False`) | 6 / 10 (60.0%) | 50.0% | 75.0% | - |
+| `signals_neutral` (0 signals) | 8 / 10 (80.0%) | 66.7% | 100.0% | 2 / 0 / 8 |
+| `signals_kpi_trust` (`weight=0.6`) | 7 / 10 (70.0%) | 50.0% | 100.0% | 1 / 0 / 9 |
+| `signals_kpi_filtered` (`weight=0.6`, `min_signal=-0.1`) | 8 / 10 (80.0%) | 66.7% | 100.0% | 2 / 0 / 8 |
+
+Caveat: because `baseline` and `signals_neutral` retrieve identical context, the
+`6/10 -> 8/10` movement between those two arms reflects 8B answer-phrasing
+variance around the `0.60` `numeric_f1` threshold (`0.5714` vs `0.8571` on Q1)
+and refusal wording on Q8, rather than a retrieval gain. Furthermore, `qwen3:8b`
+under strict `FINANCIAL_PROMPT` extracted only 5 relations across the 5 transcripts,
+so most answers drew from raw document chunks. The clean conclusion here is **zero
+accuracy regression** across both answerable and unanswerable ECT-QA slices.
