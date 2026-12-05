@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 from post_graph import (
     RESERVED_SPACE_ALL,
     AsyncPostGraph,
+    CyclicReferenceError,
     Edge,
     Vertex,
     WireBytesCallback,
@@ -27,9 +28,11 @@ from post_graph_rag.models import (
     RELATION_CONCEPT_RELATIONS,
     Concept,
     ConceptDossier,
+    ConceptSlot,
     ConceptTelemetry,
     DocumentMetadata,
     DocumentStats,
+    OntologySpec,
 )
 
 logger = logging.getLogger(__name__)
@@ -292,6 +295,14 @@ class RAGGraphStore:
                 realm=self.realm,
                 temporal_keys=(),
                 history=False,
+            )
+            # Promoted ontology specifications: lean non-temporal vertex table
+            # with history=True so every promoted version is preserved automatically.
+            await self.client.create_vertex_table(
+                "ontology_specs",
+                realm=self.realm,
+                temporal_keys=(),
+                history=True,
             )
         except Exception as e:
             raise SchemaError(f"Failed to create edge tables: {e}") from e
@@ -2812,6 +2823,12 @@ class RAGGraphStore:
             if isinstance(raw_tel, dict)
             else ConceptTelemetry()
         )
+        raw_slots = p.get("slots") or []
+        slots = [
+            ConceptSlot.model_validate(s)
+            for s in raw_slots
+            if isinstance(s, dict)
+        ]
         return Concept(
             id=str(vertex.id),
             name=str(p.get("name") or ""),
@@ -2826,10 +2843,49 @@ class RAGGraphStore:
             dirty=bool(p.get("dirty", True)),
             synthesized_at=p.get("synthesized_at"),
             dormant_since=p.get("dormant_since"),
+            slots=slots,
             dossier=dossier,
             telemetry=telemetry,
             space=getattr(vertex, "space", None),
         )
+
+    @staticmethod
+    def _merge_slots(
+        existing: Sequence[Dict[str, Any]],
+        incoming: Sequence[ConceptSlot],
+    ) -> List[Dict[str, Any]]:
+        by_name: Dict[str, Dict[str, Any]] = {}
+        for raw in existing:
+            if isinstance(raw, dict) and raw.get("name"):
+                by_name[str(raw["name"]).strip().lower()] = dict(raw)
+        for slot in incoming:
+            key = slot.name.strip().lower()
+            if not key:
+                continue
+            cur = by_name.get(key)
+            if cur is None:
+                by_name[key] = slot.model_dump()
+            else:
+                # Seeded slots keep required/origin priority while merging predicates.
+                preds = list(dict.fromkeys(list(cur.get("predicates") or []) + list(slot.predicates)))
+                cur["predicates"] = preds
+                if slot.origin == "seeded":
+                    cur["origin"] = "seeded"
+                    cur["required"] = bool(slot.required)
+                    cur["cardinality"] = slot.cardinality
+                    if slot.expected_range_concept:
+                        cur["expected_range_concept"] = slot.expected_range_concept
+                    if slot.description:
+                        cur["description"] = slot.description
+                else:
+                    if not cur.get("expected_range_concept") and slot.expected_range_concept:
+                        cur["expected_range_concept"] = slot.expected_range_concept
+                    if not cur.get("description") and slot.description:
+                        cur["description"] = slot.description
+                    if cur.get("origin") != "seeded":
+                        cur["required"] = bool(cur.get("required") or slot.required)
+                by_name[key] = cur
+        return list(by_name.values())
 
     @staticmethod
     def _merge_aliases(existing: Sequence[str], incoming: Sequence[str], canonical_name: str) -> List[str]:
@@ -2991,6 +3047,8 @@ class RAGGraphStore:
                 if cur.get("origin") == "seeded" and concept.origin == "induced":
                     cur["origin"] = "seeded"
 
+            if concept.slots:
+                cur["slots"] = self._merge_slots(cur.get("slots") or [], concept.slots)
             if is_seeded_update:
                 cur["dormant_since"] = None
             if concept.dossier is not None:
@@ -3020,6 +3078,7 @@ class RAGGraphStore:
             "dirty": bool(concept.dirty),
             "synthesized_at": concept.synthesized_at,
             "dormant_since": None,
+            "slots": [s.model_dump() for s in concept.slots],
             "dossier": concept.dossier.model_dump() if concept.dossier is not None else None,
             "telemetry": concept.telemetry.model_dump(),
         }
@@ -3935,3 +3994,301 @@ class RAGGraphStore:
                 )
                 created += 1
         return created
+
+    # ------------------------------------------------- ontology specs & merges
+
+    async def get_ontology_spec(self, space: Optional[str] = None) -> OntologySpec:
+        """Load the persisted OntologySpec for the resolved concept space (empty if none)."""
+        c_space = self.resolve_concept_space(space)
+        rows = await self.client.find_vertices(
+            "ontology_specs",
+            realm=self.realm,
+            space=c_space,
+            filters={"key": "active_ontology"},
+            include_embedding=False,
+        )
+        if not rows:
+            return OntologySpec()
+        raw = dict(rows[0].payload or {})
+        raw.pop("key", None)
+        return OntologySpec.model_validate(raw)
+
+    async def save_ontology_spec(
+        self,
+        spec: OntologySpec,
+        space: Optional[str] = None,
+    ) -> OntologySpec:
+        """Persist a new version of *spec* in ``ontology_specs`` via post-graph."""
+        c_space = self.resolve_concept_space(space)
+        rows = await self.client.find_vertices(
+            "ontology_specs",
+            realm=self.realm,
+            space=c_space,
+            filters={"key": "active_ontology"},
+            include_embedding=False,
+        )
+        prev_ver = int((rows[0].payload or {}).get("version") or 0) if rows else 0
+        next_spec = spec.model_copy(
+            update={
+                "version": max(prev_ver + 1, int(spec.version or 0)),
+                "updated_at": _utc_now(),
+            }
+        )
+        payload = {"key": "active_ontology", **next_spec.model_dump()}
+        if rows:
+            await self.client.update_vertex(
+                "ontology_specs",
+                realm=self.realm,
+                vertex_id=rows[0].id,
+                payload=payload,
+                replace=True,
+            )
+        else:
+            await self.client.add_vertex(
+                "ontology_specs",
+                realm=self.realm,
+                space=c_space,
+                payload=payload,
+            )
+        return next_spec
+
+    async def add_concept_slot(
+        self,
+        concept_id: str,
+        slot: ConceptSlot,
+    ) -> Optional[Vertex]:
+        """Attach or merge an expected :class:`ConceptSlot` onto a Concept vertex."""
+        v = await self.get_concept_by_id(concept_id, include_dormant=True)
+        if v is None:
+            return None
+        payload = dict(v.payload or {})
+        payload["slots"] = self._merge_slots(payload.get("slots") or [], [slot])
+        return await self.client.update_vertex(
+            "concepts",
+            realm=self.realm,
+            vertex_id=v.id,
+            payload=payload,
+            replace=True,
+        )
+
+    async def merge_concepts(
+        self,
+        source_id: str,
+        target_id: str,
+        *,
+        space: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Merge *source_id* into *target_id*, re-pointing all edges and preserving aliases and slots.
+
+        Refuses to delete a ``locked=True`` concept.
+        """
+        sid, tid = str(source_id), str(target_id)
+        if sid == tid:
+            raise ValueError("Cannot merge a concept into itself.")
+        src_v = await self.get_concept_by_id(sid, include_dormant=True)
+        tgt_v = await self.get_concept_by_id(tid, include_dormant=True)
+        if src_v is None or tgt_v is None:
+            raise ValueError(f"Cannot merge missing concept(s): source={sid!r}, target={tid!r}")
+        src_c = self.vertex_to_concept(src_v)
+        tgt_c = self.vertex_to_concept(tgt_v)
+        if src_c.locked:
+            raise ValueError(
+                f"Cannot merge locked concept {src_c.name!r} into {tgt_c.name!r}; "
+                f"reverse the merge direction or unlock it first."
+            )
+
+        c_space = self.resolve_concept_space(space)
+
+        # Merge aliases, slots, and fallback metadata into target.
+        tgt_payload = dict(tgt_v.payload or {})
+        tgt_payload["aliases"] = self._merge_aliases(
+            tgt_payload.get("aliases") or [],
+            [src_c.name] + list(src_c.aliases),
+            tgt_c.name,
+        )
+        if src_c.slots:
+            tgt_payload["slots"] = self._merge_slots(
+                tgt_payload.get("slots") or [], src_c.slots
+            )
+        if not tgt_c.locked:
+            if not tgt_payload.get("definition") and src_c.definition:
+                tgt_payload["definition"] = src_c.definition
+            if not tgt_payload.get("scope_in") and src_c.scope_in:
+                tgt_payload["scope_in"] = src_c.scope_in
+            if not tgt_payload.get("scope_out") and src_c.scope_out:
+                tgt_payload["scope_out"] = src_c.scope_out
+        tgt_payload["dirty"] = True
+        if tgt_payload.get("origin") != "seeded":
+            tgt_payload["origin"] = "merged"
+        await self.client.update_vertex(
+            "concepts", realm=self.realm, vertex_id=tgt_v.id, payload=tgt_payload, replace=True
+        )
+
+        repointed = 0
+        # Re-point entity_concepts and relation_concepts edges.
+        for tbl in ("entity_concepts", "relation_concepts"):
+            for e in await self.client.get_edges(
+                tbl, realm=self.realm, space=c_space, include_embedding=False
+            ):
+                if str(e.to_id) == sid:
+                    await self._upsert_concept_edge(
+                        tbl,
+                        from_id=str(e.from_id),
+                        to_id=tid,
+                        relation_type=e.relation_type,
+                        payload=dict(e.payload or {}),
+                        space=c_space,
+                        check_cycle=False,
+                    )
+                    repointed += 1
+
+        # Re-point concept_hierarchy (skipping self-loops and cyclic edges).
+        for e in await self.client.get_edges(
+            "concept_hierarchy", realm=self.realm, space=c_space, include_embedding=False
+        ):
+            new_from = tid if str(e.from_id) == sid else str(e.from_id)
+            new_to = tid if str(e.to_id) == sid else str(e.to_id)
+            if (new_from == str(e.from_id) and new_to == str(e.to_id)) or new_from == new_to:
+                continue
+            try:
+                await self._upsert_concept_edge(
+                    "concept_hierarchy",
+                    from_id=new_from,
+                    to_id=new_to,
+                    relation_type=e.relation_type,
+                    payload=dict(e.payload or {}),
+                    space=c_space,
+                    check_cycle=True,
+                )
+                repointed += 1
+            except CyclicReferenceError:
+                pass
+
+        # Re-point concept_associations (skipping self-loops).
+        for e in await self.client.get_edges(
+            "concept_associations", realm=self.realm, space=c_space, include_embedding=False
+        ):
+            new_from = tid if str(e.from_id) == sid else str(e.from_id)
+            new_to = tid if str(e.to_id) == sid else str(e.to_id)
+            if (new_from == str(e.from_id) and new_to == str(e.to_id)) or new_from == new_to:
+                continue
+            await self._upsert_concept_edge(
+                "concept_associations",
+                from_id=new_from,
+                to_id=new_to,
+                relation_type=e.relation_type,
+                payload=dict(e.payload or {}),
+                space=c_space,
+                check_cycle=False,
+            )
+            repointed += 1
+
+        # Delete source concept (post-graph FK cascades remaining edges pointing to source).
+        await self.client.delete_vertex("concepts", realm=self.realm, vertex_id=src_v.id)
+        await self.recompute_concept_depths(space=space)
+        await self.refresh_community_concept_bridges(space=space)
+        await self.refresh_concept_telemetry_and_dormancy(concept_ids=[tid], space=space)
+
+        return {
+            "merged_from": src_c.name,
+            "merged_into": tgt_c.name,
+            "target_id": tid,
+            "edges_repointed": repointed,
+        }
+
+    async def get_ontology_graph_view(self, space: Optional[str] = None) -> Dict[str, Any]:
+        """Load active entities, active relations, concepts, and concept groundings for discovery/audit."""
+        c_space = self.resolve_concept_space(space)
+        d_space = self.resolve_concept_data_space(space)
+
+        ent_vertices = await self.client.get_vertices(
+            "entities", realm=self.realm, space=d_space, include_embedding=True
+        )
+        entities_by_id: Dict[str, Dict[str, Any]] = {}
+        for v in ent_vertices:
+            vp = v.payload or {}
+            if vp.get("dormant_since") is not None or vp.get("archived_at") is not None:
+                continue
+            entities_by_id[str(v.id)] = {
+                "id": str(v.id),
+                "name": str(vp.get("name") or str(v.id)),
+                "type": str(vp.get("type") or "Concept"),
+                "description": str(vp.get("description") or ""),
+                "embedding": list(v.embedding) if v.embedding is not None else None,
+            }
+
+        rel_edges = await self.client.get_edges(
+            "relations", realm=self.realm, space=d_space, include_embedding=True
+        )
+        active_relations: List[Dict[str, Any]] = []
+        all_non_dormant_relations: List[Dict[str, Any]] = []
+        for r in rel_edges:
+            rp = r.payload or {}
+            if rp.get("dormant_since") is not None:
+                continue
+            src = entities_by_id.get(str(r.from_id))
+            tgt = entities_by_id.get(str(r.to_id))
+            row = {
+                "id": str(r.id),
+                "from_id": str(r.from_id),
+                "to_id": str(r.to_id),
+                "from_name": src["name"] if src else str(r.from_id),
+                "to_name": tgt["name"] if tgt else str(r.to_id),
+                "predicate": r.relation_type,
+                "description": str(rp.get("description") or ""),
+                "negated": bool(rp.get("negated", False)),
+                "superseded_by": rp.get("superseded_by"),
+                "valid_from": rp.get("valid_from"),
+                "valid_to": rp.get("valid_to"),
+                "t_created": rp.get("t_created"),
+                "embedding": list(r.embedding) if r.embedding is not None else None,
+            }
+            all_non_dormant_relations.append(row)
+            if not rp.get("superseded_by"):
+                active_relations.append(row)
+
+        concept_vertices = await self.list_concepts(
+            space=space, include_dormant=False, include_embedding=True
+        )
+        concepts_by_id: Dict[str, Concept] = {}
+        concept_embeddings: Dict[str, List[float]] = {}
+        for cv in concept_vertices:
+            cid = str(cv.id)
+            concepts_by_id[cid] = self.vertex_to_concept(cv)
+            if cv.embedding is not None:
+                concept_embeddings[cid] = list(cv.embedding)
+
+        entity_to_concepts: Dict[str, Set[str]] = {}
+        concept_to_entities: Dict[str, Set[str]] = {cid: set() for cid in concepts_by_id}
+        for ec in await self.client.get_edges(
+            "entity_concepts", realm=self.realm, space=c_space, include_embedding=False
+        ):
+            eid, cid = str(ec.from_id), str(ec.to_id)
+            if eid in entities_by_id and cid in concepts_by_id:
+                entity_to_concepts.setdefault(eid, set()).add(cid)
+                concept_to_entities[cid].add(eid)
+
+        concept_to_relations: Dict[str, Set[str]] = {cid: set() for cid in concepts_by_id}
+        active_rel_ids = {r["id"] for r in active_relations}
+        for rc in await self.client.get_edges(
+            "relation_concepts", realm=self.realm, space=c_space, include_embedding=False
+        ):
+            rid, cid = str(rc.from_id), str(rc.to_id)
+            if rid in active_rel_ids and cid in concepts_by_id:
+                concept_to_relations[cid].add(rid)
+
+        hier_edges = await self.get_concept_hierarchy_edges(space=space)
+        assoc_edges = await self.get_concept_association_edges(space=space)
+
+        return {
+            "entities_by_id": entities_by_id,
+            "active_relations": active_relations,
+            "all_relations": all_non_dormant_relations,
+            "concepts_by_id": concepts_by_id,
+            "concept_embeddings": concept_embeddings,
+            "entity_to_concepts": entity_to_concepts,
+            "concept_to_entities": concept_to_entities,
+            "concept_to_relations": concept_to_relations,
+            "hierarchy_edges": hier_edges,
+            "association_edges": assoc_edges,
+        }

@@ -29,10 +29,14 @@ from post_graph_rag.models import (
     DocumentContext,
     DocumentMetadata,
     DocumentStats,
+    OntologyAuditReport,
+    OntologyProposal,
+    OntologySpec,
     QueryParam,
     content_hash,
     document_key,
 )
+from post_graph_rag.ontology import OntologyApplier, OntologyAuditor, OntologyDiscoverer
 from post_graph_rag.reporting import CommunityReporter, report_to_text
 
 logger = logging.getLogger(__name__)
@@ -228,6 +232,10 @@ class GraphRAG:
             track_wire_bytes=track_wire_bytes,
         )
         self.concept_builder = ConceptBuilder(self.store, self.llm, self.config)
+        self.ontology_discoverer = OntologyDiscoverer(self.store, self.llm, self.config)
+        self.ontology_applier = OntologyApplier(self.store, self.llm, self.config)
+        self.ontology_auditor = OntologyAuditor(self.store, self.llm, self.config)
+        self._active_ontology: Optional[OntologySpec] = None
 
     def set_functional_predicates(self, preds: Set[str]) -> None:
         """Replace active functional predicates on both config and extractor."""
@@ -259,9 +267,85 @@ class GraphRAG:
         return merged_funcs
 
     async def initialize(self):
-        """Initialize database connection and schema."""
+        """Initialize database connection, schema, and any persisted promoted ontology."""
         await self.store.connect()
         await self.store.initialize_schema()
+        try:
+            spec = await self.store.get_ontology_spec()
+            if spec.version > 0:
+                await self._activate_ontology_spec(spec)
+        except Exception as e:
+            logger.debug("Loading persisted ontology spec during initialize skipped: %s", e)
+
+    async def _activate_ontology_spec(
+        self,
+        spec: OntologySpec,
+        *,
+        space: Optional[str] = None,
+    ) -> None:
+        """Merge persisted deterministic ontology rules into runtime config and extractor.
+
+        Explicit caller RAGConfig aliases always win over promoted aliases.
+        LLM extraction prompt steering (predicate_vocabulary, concept classes)
+        is activated only when ``config.ontology_guide_extraction`` is True.
+        """
+        self._active_ontology = spec
+        if spec.functional_predicates:
+            merged_funcs = set(self.config.functional_predicates or set()) | {
+                normalise_predicate(p) for p in spec.functional_predicates if p
+            }
+            self.config.functional_predicates = merged_funcs
+
+        if spec.predicate_aliases:
+            cur_aliases = dict(self.config.predicate_aliases or {})
+            cur_norm_keys = {normalise_predicate(k) for k in cur_aliases}
+            for alias, canonical in spec.predicate_aliases.items():
+                na = normalise_predicate(alias)
+                nc = normalise_predicate(canonical)
+                if na and nc and na not in cur_norm_keys:
+                    cur_aliases[na] = nc
+                    cur_norm_keys.add(na)
+            self.config.predicate_aliases = cur_aliases
+
+        if spec.exclusive_predicate_groups:
+            existing_groups = list(self.config.exclusive_predicate_groups or [])
+            seen_groups = {
+                tuple(sorted({normalise_predicate(p) for p in grp if p}))
+                for grp in existing_groups
+            }
+            for grp in spec.exclusive_predicate_groups:
+                norm_grp = tuple(sorted({normalise_predicate(p) for p in grp if p}))
+                if len(norm_grp) >= 2 and norm_grp not in seen_groups:
+                    existing_groups.append(list(norm_grp))
+                    seen_groups.add(norm_grp)
+            self.config.exclusive_predicate_groups = existing_groups
+
+        if self.config.ontology_guide_extraction:
+            if spec.predicate_vocabulary:
+                cur_vocab = list(self.config.predicate_vocabulary or [])
+                seen_v = {normalise_predicate(p) for p in cur_vocab}
+                for p in spec.predicate_vocabulary:
+                    np = normalise_predicate(p)
+                    if np and np not in seen_v:
+                        cur_vocab.append(np)
+                        seen_v.add(np)
+                self.config.predicate_vocabulary = cur_vocab
+            try:
+                concepts = await self.store.list_concepts(space=space, include_dormant=False)
+                if concepts:
+                    cur_types = list(getattr(self.extractor, "entity_types", None) or [])
+                    seen_t = {t.lower() for t in cur_types}
+                    for cv in concepts:
+                        c = self.store.vertex_to_concept(cv)
+                        if c.kind == "taxonomic" and c.name and c.name.lower() not in seen_t:
+                            cur_types.append(c.name)
+                            seen_t.add(c.name.lower())
+                    if cur_types:
+                        self.extractor.entity_types = cur_types
+            except Exception as e:
+                logger.debug("Concept class sync into extractor skipped: %s", e)
+
+        self._sync_extractor_rules()
 
     async def watermark(self, space=None):
         """The database clock now, as an ISO instant.
@@ -1582,6 +1666,94 @@ class GraphRAG:
             "hierarchy": hierarchy,
             "associations": associations,
         }
+
+    # ---------------------------------------------- automatic ontology discovery
+
+    async def get_ontology(self, space: Optional[str] = None) -> OntologySpec:
+        """Load the persisted versioned :class:`OntologySpec` from PostgreSQL via post-graph."""
+        return await self.store.get_ontology_spec(space=space)
+
+    async def discover_ontology(
+        self,
+        space: Optional[str] = None,
+        *,
+        auto_apply: str = "none",
+        min_confidence: Optional[float] = None,
+        reconcile_existing: bool = False,
+    ) -> OntologyProposal:
+        """Run hybrid graph-statistics + LLM ontology discovery over the graph.
+
+        ``auto_apply`` controls governance:
+        - ``"none"`` (default): read-only shadow proposal; call :meth:`apply_ontology` to promote.
+        - ``"safe"``: auto-applies only low-risk additive items (slots, signatures, vocabulary, disjointness).
+        - ``"all"``: auto-applies all risk tiers above ``min_confidence``.
+        """
+        mode = (auto_apply or "none").strip().lower()
+        if mode not in ("none", "safe", "all"):
+            raise ValueError(
+                f"Invalid auto_apply mode {auto_apply!r}. Expected 'none', 'safe', or 'all'."
+            )
+        self.ontology_discoverer.llm = self.llm
+        proposal = await self.ontology_discoverer.discover(space=space)
+        if mode == "safe":
+            receipt = await self.apply_ontology(
+                proposal,
+                min_confidence=min_confidence,
+                allowed_risk_tiers=("low",),
+                reconcile_existing=reconcile_existing,
+                space=space,
+            )
+            proposal.stats["auto_apply_receipt"] = receipt
+        elif mode == "all":
+            receipt = await self.apply_ontology(
+                proposal,
+                min_confidence=min_confidence,
+                allowed_risk_tiers=("low", "medium", "high"),
+                reconcile_existing=reconcile_existing,
+                space=space,
+            )
+            proposal.stats["auto_apply_receipt"] = receipt
+        return proposal
+
+    async def apply_ontology(
+        self,
+        proposal: Union[OntologyProposal, Dict[str, Any]],
+        *,
+        min_confidence: Optional[float] = None,
+        allowed_risk_tiers: Optional[Sequence[str]] = None,
+        reconcile_existing: bool = False,
+        space: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Promote approved items from *proposal* into PostgreSQL and activate runtime rules."""
+        prop_obj = (
+            proposal
+            if isinstance(proposal, OntologyProposal)
+            else OntologyProposal.model_validate(proposal)
+        )
+        self.ontology_applier.llm = self.llm
+        receipt = await self.ontology_applier.apply(
+            prop_obj,
+            min_confidence=min_confidence,
+            allowed_risk_tiers=allowed_risk_tiers,
+            reconcile_existing=reconcile_existing,
+            space=space,
+        )
+        saved = await self.store.get_ontology_spec(space=space)
+        await self._activate_ontology_spec(saved, space=space)
+        return receipt
+
+    async def audit_ontology(
+        self,
+        space: Optional[str] = None,
+        *,
+        include_llm_analysis: bool = True,
+    ) -> OntologyAuditReport:
+        """Audit the graph against the promoted ontology (structural + optional LLM analysis)."""
+        self.ontology_auditor.llm = self.llm
+        return await self.ontology_auditor.audit(
+            space=space,
+            include_llm_analysis=include_llm_analysis,
+        )
 
     async def _build_community_hierarchy(self, assignment, edges,
                                          built_vertices, target_space):
