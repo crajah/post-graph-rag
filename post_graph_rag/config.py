@@ -560,6 +560,26 @@ class RAGConfig:
         default_factory=lambda: int(_env("RAG_CONCEPT_CANDIDATE_K", "6"))
     )
 
+    # Automatic ontology discovery & auditing settings. Deterministic promoted
+    # rules (functional_predicates, exclusive_predicate_groups, predicate_aliases)
+    # activate automatically once persisted; LLM extraction prompt steering is
+    # gated behind ontology_guide_extraction (default False).
+    ontology_guide_extraction: bool = field(
+        default_factory=lambda: _env("RAG_ONTOLOGY_GUIDE_EXTRACTION", "0").lower() in ("1", "true", "yes")
+    )
+    ontology_min_confidence: float = field(
+        default_factory=lambda: float(_env("RAG_ONTOLOGY_MIN_CONFIDENCE", "0.7"))
+    )
+    ontology_merge_overlap_threshold: float = field(
+        default_factory=lambda: float(_env("RAG_ONTOLOGY_MERGE_OVERLAP", "0.80"))
+    )
+    ontology_split_min_items: int = field(
+        default_factory=lambda: int(_env("RAG_ONTOLOGY_SPLIT_MIN_ITEMS", "6"))
+    )
+    ontology_slot_min_fill_rate: float = field(
+        default_factory=lambda: float(_env("RAG_ONTOLOGY_SLOT_MIN_FILL_RATE", "0.50"))
+    )
+
     def __post_init__(self) -> None:
         _validate_sync_callback(self.on_usage, "on_usage")
         _validate_sync_callback(self.on_wire_bytes, "on_wire_bytes")

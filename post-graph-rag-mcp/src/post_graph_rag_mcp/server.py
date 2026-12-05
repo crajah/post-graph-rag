@@ -15,10 +15,12 @@ from mcp.server.fastmcp import Context, FastMCP
 from post_graph_rag import (
     Concept,
     ConceptLink,
+    ConceptSlot,
     DocumentMetadata,
     Entity,
     ExtractionResult,
     GraphRAG,
+    OntologyProposal,
     QueryParam,
     Triple,
 )
@@ -108,6 +110,23 @@ class EntityInput(BaseModel):
     )
 
 
+class ConceptSlotInput(BaseModel):
+    """Expected attribute or relation slot attached to a Concept."""
+
+    name: str = Field(..., description="Canonical slot name (e.g. auth_provider, causation).")
+    predicates: list[str] = Field(
+        default_factory=list,
+        description="Relation predicates that satisfy this slot (e.g. ['uses_auth']).",
+    )
+    expected_range_concept: str | None = Field(
+        default=None,
+        description="Optional target Concept name that the slot object should belong to.",
+    )
+    required: bool = Field(default=False, description="Whether missing this slot is a required gap.")
+    cardinality: Literal["single", "many"] = Field(default="single")
+    description: str = Field(default="")
+
+
 class ConceptInput(BaseModel):
     """Semantic concept definition supplied by the host agent."""
 
@@ -123,6 +142,10 @@ class ConceptInput(BaseModel):
     locked: bool = Field(
         default=False,
         description="When True, induction never overwrites definition, scope_in, scope_out, or kind.",
+    )
+    slots: list[ConceptSlotInput] = Field(
+        default_factory=list,
+        description="Optional expected attribute or relation slots for instances of this concept.",
     )
 
 
@@ -899,6 +922,18 @@ def create_mcp_server(
                 scope_out=c.scope_out,
                 origin="seeded",
                 locked=c.locked,
+                slots=[
+                    ConceptSlot(
+                        name=s.name,
+                        predicates=s.predicates,
+                        expected_range_concept=s.expected_range_concept,
+                        required=s.required,
+                        cardinality=s.cardinality,
+                        origin="seeded",
+                        description=s.description,
+                    )
+                    for s in c.slots
+                ],
             )
             for c in concepts
         ]
@@ -1049,6 +1084,96 @@ def create_mcp_server(
             **tree,
         }
 
+    # ------------------------------------------------- ontology discovery tools
+
+    @mcp.tool()
+    async def get_ontology(space: str | None = None) -> dict[str, Any]:
+        """Return the active persisted OntologySpec (rules, signatures, version) from PostgreSQL."""
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        spec = await rag.get_ontology(space=target_space)
+        return {
+            "realm": cfg.realm,
+            "space": target_space,
+            **spec.model_dump(),
+        }
+
+    @mcp.tool()
+    async def discover_ontology(
+        space: str | None = None,
+        auto_apply: Literal["none", "safe", "all"] = "none",
+        min_confidence: float | None = None,
+        reconcile_existing: bool = False,
+    ) -> dict[str, Any]:
+        """Run hybrid graph-statistics + LLM ontology discovery over predicates, taxonomy, and slots.
+
+        Requires autonomous LLM mode (OPENAI_API_KEY). Defaults to ``auto_apply='none'`` (read-only
+        proposal with dry-run reconciliation impact counts).
+        """
+        if not cfg.autonomous_llm_enabled:
+            raise ValueError(
+                "discover_ontology requires OPENAI_API_KEY (autonomous LLM mode). "
+                "In zero-key mode, construct or edit an OntologyProposal and pass it to apply_ontology, "
+                "or run audit_ontology with include_llm_analysis=False."
+            )
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        proposal = await rag.discover_ontology(
+            space=target_space,
+            auto_apply=auto_apply,
+            min_confidence=min_confidence,
+            reconcile_existing=reconcile_existing,
+        )
+        return proposal.model_dump()
+
+    @mcp.tool()
+    async def apply_ontology(
+        proposal: dict[str, Any],
+        min_confidence: float | None = None,
+        allowed_risk_tiers: list[Literal["low", "medium", "high"]] | None = None,
+        reconcile_existing: bool = False,
+        space: str | None = None,
+    ) -> dict[str, Any]:
+        """Promote approved items from an OntologyProposal into PostgreSQL via post-graph."""
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        prop_obj = OntologyProposal.model_validate(proposal)
+        return await rag.apply_ontology(
+            prop_obj,
+            min_confidence=min_confidence,
+            allowed_risk_tiers=allowed_risk_tiers,
+            reconcile_existing=reconcile_existing,
+            space=target_space,
+        )
+
+    @mcp.tool()
+    async def audit_ontology(
+        space: str | None = None,
+        include_llm_analysis: bool | None = None,
+    ) -> dict[str, Any]:
+        """Audit the graph against the promoted ontology (slot gaps, signatures, disjointness, coverage).
+
+        Defaults ``include_llm_analysis`` to True when OPENAI_API_KEY is configured and False in
+        zero-key mode (so structural audits always work without an external LLM key).
+        """
+        use_llm = (
+            cfg.autonomous_llm_enabled
+            if include_llm_analysis is None
+            else bool(include_llm_analysis)
+        )
+        if use_llm and not cfg.autonomous_llm_enabled:
+            raise ValueError(
+                "audit_ontology(include_llm_analysis=True) requires OPENAI_API_KEY. "
+                "Pass include_llm_analysis=False (or omit it) for zero-key structural auditing."
+            )
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        report = await rag.audit_ontology(
+            space=target_space,
+            include_llm_analysis=use_llm,
+        )
+        return report.model_dump()
+
     # --------------------------------------------------------------- resources
 
     @mcp.resource(
@@ -1131,6 +1256,24 @@ def create_mcp_server(
                 "realm": cfg.realm,
                 "space": cfg.default_space,
                 **tree,
+            },
+            indent=2,
+        )
+
+    @mcp.resource(
+        "memory://ontology",
+        name="memory_ontology",
+        description="Active persisted OntologySpec (functional predicates, aliases, exclusive groups, domain/range signatures).",
+        mime_type="application/json",
+    )
+    async def resource_memory_ontology() -> str:
+        rag = await mgr.get_rag()
+        spec = await rag.get_ontology(space=cfg.default_space)
+        return json.dumps(
+            {
+                "realm": cfg.realm,
+                "space": cfg.default_space,
+                **spec.model_dump(),
             },
             indent=2,
         )

@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 CONCEPT_HIERARCHY_RELATIONS = ("is_a", "part_of")
-CONCEPT_ASSOCIATION_RELATIONS = ("contrasts_with", "depends_on", "relates_to")
+CONCEPT_ASSOCIATION_RELATIONS = ("contrasts_with", "depends_on", "relates_to", "disjoint_with")
 ENTITY_CONCEPT_RELATIONS = ("instance_of", "exemplifies", "implements")
 RELATION_CONCEPT_RELATIONS = ("supports", "contradicts")
 COMMUNITY_CONCEPT_RELATIONS = ("covers",)
@@ -272,6 +272,30 @@ class ConceptTelemetry(BaseModel):
     salience: float = 0.0
 
 
+class ConceptSlot(BaseModel):
+    """Expected attribute or relation slot for instances of a Concept."""
+
+    name: str = Field(..., description="Canonical slot name (e.g. auth_provider, causation, cfo).")
+    predicates: List[str] = Field(
+        default_factory=list,
+        description="Relation predicates that fill this slot (e.g. ['uses_auth']).",
+    )
+    expected_range_concept: Optional[str] = Field(
+        default=None,
+        description="Optional Concept name that the slot target entity should belong to.",
+    )
+    required: bool = Field(
+        default=False,
+        description="Whether missing this slot on an instance should be reported as a required gap.",
+    )
+    cardinality: str = Field(
+        default="single",
+        description="Expected cardinality: 'single' or 'many'.",
+    )
+    origin: str = Field(default="induced", description="'seeded' or 'induced'.")
+    description: str = Field(default="")
+
+
 class Concept(BaseModel):
     """Three-layer semantic Concept node stored in the ``concepts`` vertex table."""
 
@@ -306,6 +330,7 @@ class Concept(BaseModel):
     dirty: bool = True
     synthesized_at: Optional[str] = None
     dormant_since: Optional[str] = None
+    slots: List[ConceptSlot] = Field(default_factory=list)
     dossier: Optional[ConceptDossier] = None
     telemetry: ConceptTelemetry = Field(default_factory=ConceptTelemetry)
     space: Optional[str] = None
@@ -338,3 +363,240 @@ class ConceptGrounding(BaseModel):
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     rationale: str = Field(default="")
     origin: str = Field(default="induced")
+
+
+# ------------------------------------------------ Automatic Ontology Discovery
+
+
+class PredicateSignature(BaseModel):
+    """Domain, range, cardinality, and inverse signature for a relation predicate."""
+
+    predicate: str = Field(..., description="Normalised snake_case predicate.")
+    domain_concept: Optional[str] = Field(
+        default=None, description="Expected Concept for the subject entity."
+    )
+    range_concept: Optional[str] = Field(
+        default=None, description="Expected Concept for the object entity."
+    )
+    cardinality: str = Field(default="many", description="'single' or 'many'.")
+    inverse_predicate: Optional[str] = Field(
+        default=None, description="Optional inverse predicate (e.g. employs <-> employed_by)."
+    )
+    description: str = Field(default="")
+
+
+class OntologySpec(BaseModel):
+    """Versioned promoted ontology persisted in PostgreSQL via post-graph ``ontology_specs``."""
+
+    version: int = 0
+    updated_at: Optional[str] = None
+    functional_predicates: List[str] = Field(default_factory=list)
+    predicate_aliases: Dict[str, str] = Field(default_factory=dict)
+    exclusive_predicate_groups: List[List[str]] = Field(default_factory=list)
+    predicate_vocabulary: List[str] = Field(default_factory=list)
+    predicate_signatures: Dict[str, PredicateSignature] = Field(default_factory=dict)
+    applied_proposals: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class FunctionalPredicateProposal(BaseModel):
+    predicate: str
+    confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    support_count: int = 0
+    fanout_ratio: float = 0.0
+    evidence_basis: str = "statistical+llm"
+    evidence_sample: List[str] = Field(default_factory=list)
+    rationale: str = ""
+    reconciliation_impact_count: int = 0
+    risk_tier: str = "high"
+    approved: bool = True
+
+
+class PredicateAliasProposal(BaseModel):
+    alias: str
+    canonical: str
+    confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    support_count: int = 0
+    evidence_basis: str = "statistical+llm"
+    evidence_sample: List[str] = Field(default_factory=list)
+    rationale: str = ""
+    risk_tier: str = "high"
+    approved: bool = True
+
+
+class ExclusiveGroupProposal(BaseModel):
+    predicates: List[str]
+    confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    support_count: int = 0
+    evidence_basis: str = "statistical+llm"
+    evidence_sample: List[str] = Field(default_factory=list)
+    rationale: str = ""
+    reconciliation_impact_count: int = 0
+    risk_tier: str = "high"
+    approved: bool = True
+
+
+class PredicateSignatureProposal(BaseModel):
+    signature: PredicateSignature
+    confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    support_count: int = 0
+    evidence_basis: str = "statistical+llm"
+    evidence_sample: List[str] = Field(default_factory=list)
+    rationale: str = ""
+    risk_tier: str = "low"
+    approved: bool = True
+
+
+class ConceptMergeProposal(BaseModel):
+    source_concept: str
+    target_concept: str
+    jaccard_overlap: float = 0.0
+    cosine_similarity: float = 0.0
+    confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    support_count: int = 0
+    evidence_basis: str = "statistical+llm"
+    rationale: str = ""
+    risk_tier: str = "medium"
+    approved: bool = True
+
+
+class SubConceptProposal(BaseModel):
+    name: str
+    definition: str = ""
+    scope_in: str = ""
+    scope_out: str = ""
+    relation_to_parent: str = "is_a"
+    member_entity_ids: List[str] = Field(default_factory=list)
+    member_relation_ids: List[str] = Field(default_factory=list)
+
+
+class ConceptSplitProposal(BaseModel):
+    concept_name: str
+    subconcepts: List[SubConceptProposal] = Field(default_factory=list)
+    dispersion: float = 0.0
+    confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    support_count: int = 0
+    evidence_basis: str = "statistical+llm"
+    rationale: str = ""
+    risk_tier: str = "medium"
+    approved: bool = True
+
+
+class DisjointnessProposal(BaseModel):
+    concept_a: str
+    concept_b: str
+    confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+    support_count: int = 0
+    evidence_basis: str = "statistical+llm"
+    rationale: str = ""
+    risk_tier: str = "low"
+    approved: bool = True
+
+
+class SlotProposal(BaseModel):
+    concept_name: str
+    slot: ConceptSlot
+    fill_rate: float = 0.0
+    confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    support_count: int = 0
+    evidence_basis: str = "statistical+llm"
+    rationale: str = ""
+    risk_tier: str = "low"
+    approved: bool = True
+
+
+class ReconciliationPreview(BaseModel):
+    """Dry-run impact report showing how many existing relations would be superseded."""
+
+    functional_edges_to_supersede: int = 0
+    exclusive_edges_to_supersede: int = 0
+    details: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class OntologyProposal(BaseModel):
+    """Auditable, inspectable ontology discovery proposal returned by ``discover_ontology()``."""
+
+    space: str
+    concept_scope: str = "space"
+    generated_at: str = ""
+    base_version: int = 0
+    functional_predicates: List[FunctionalPredicateProposal] = Field(default_factory=list)
+    predicate_aliases: List[PredicateAliasProposal] = Field(default_factory=list)
+    exclusive_groups: List[ExclusiveGroupProposal] = Field(default_factory=list)
+    predicate_signatures: List[PredicateSignatureProposal] = Field(default_factory=list)
+    predicate_vocabulary: List[str] = Field(default_factory=list)
+    concept_merges: List[ConceptMergeProposal] = Field(default_factory=list)
+    concept_splits: List[ConceptSplitProposal] = Field(default_factory=list)
+    disjointness: List[DisjointnessProposal] = Field(default_factory=list)
+    slots: List[SlotProposal] = Field(default_factory=list)
+    reconciliation_preview: ReconciliationPreview = Field(default_factory=ReconciliationPreview)
+    stats: Dict[str, Any] = Field(default_factory=dict)
+
+
+class SlotGap(BaseModel):
+    gap_kind: str  # "instance" | "concept"
+    concept_name: str
+    slot_name: str
+    required: bool = False
+    entity_id: Optional[str] = None
+    entity_name: Optional[str] = None
+    expected_predicates: List[str] = Field(default_factory=list)
+    expected_range_concept: Optional[str] = None
+    severity: str = "medium"
+
+
+class SignatureViolation(BaseModel):
+    relation_id: str
+    subject_name: str
+    predicate: str
+    object_name: str
+    expected_domain: Optional[str] = None
+    actual_subject_concepts: List[str] = Field(default_factory=list)
+    expected_range: Optional[str] = None
+    actual_object_concepts: List[str] = Field(default_factory=list)
+    reason: str = ""
+
+
+class DisjointnessViolation(BaseModel):
+    entity_id: str
+    entity_name: str
+    concept_a: str
+    concept_b: str
+    rationale: str = ""
+
+
+class AuditFinding(BaseModel):
+    category: str
+    severity: str = "medium"
+    summary: str
+    affected_ids: List[str] = Field(default_factory=list)
+    follow_up_question: str = ""
+    remediation: str = ""
+
+
+class OntologyCoverageSummary(BaseModel):
+    total_active_entities: int = 0
+    grounded_entities: int = 0
+    entity_grounding_rate: float = 0.0
+    total_active_relations: int = 0
+    signature_checked_relations: int = 0
+    signature_compliant_relations: int = 0
+    signature_compliance_rate: float = 1.0
+    required_slot_checks: int = 0
+    required_slot_filled: int = 0
+    required_slot_fill_rate: float = 1.0
+    completeness_score: float = 0.0
+
+
+class OntologyAuditReport(BaseModel):
+    space: str
+    concept_scope: str = "space"
+    ontology_version: int = 0
+    audited_at: str = ""
+    slot_gaps: List[SlotGap] = Field(default_factory=list)
+    signature_violations: List[SignatureViolation] = Field(default_factory=list)
+    disjointness_violations: List[DisjointnessViolation] = Field(default_factory=list)
+    coverage: OntologyCoverageSummary = Field(default_factory=OntologyCoverageSummary)
+    llm_findings: List[AuditFinding] = Field(default_factory=list)
+    llm_false_positive_notes: List[str] = Field(default_factory=list)
+    follow_up_questions: List[str] = Field(default_factory=list)
+    llm_analyzed: bool = False
