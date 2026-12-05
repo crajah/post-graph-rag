@@ -13,6 +13,8 @@ from typing import Any, Literal
 
 from mcp.server.fastmcp import Context, FastMCP
 from post_graph_rag import (
+    Concept,
+    ConceptLink,
     DocumentMetadata,
     Entity,
     ExtractionResult,
@@ -104,6 +106,37 @@ class EntityInput(BaseModel):
         default_factory=list,
         description="Alternate names, abbreviations, or surface forms for this entity.",
     )
+
+
+class ConceptInput(BaseModel):
+    """Semantic concept definition supplied by the host agent."""
+
+    name: str = Field(..., description="Canonical concept name.")
+    aliases: list[str] = Field(default_factory=list, description="Alternate names or synonyms.")
+    kind: str = Field(
+        default="taxonomic",
+        description="Semantic kind (e.g. taxonomic, thematic, mechanism, risk, metric, principle).",
+    )
+    definition: str = Field(default="", description="Domain definition independent of any single chunk.")
+    scope_in: str = Field(default="", description="Inclusion rules for grounding to this concept.")
+    scope_out: str = Field(default="", description="Exclusion rules for grounding to this concept.")
+    locked: bool = Field(
+        default=False,
+        description="When True, induction never overwrites definition, scope_in, scope_out, or kind.",
+    )
+
+
+class ConceptLinkInput(BaseModel):
+    """Typed link between two concepts (hierarchy DAG or lateral association)."""
+
+    source: str = Field(..., description="Source concept name or ID (child for is_a/part_of).")
+    target: str = Field(..., description="Target concept name or ID (parent for is_a/part_of).")
+    relation_type: str = Field(
+        ...,
+        description="One of is_a, part_of (DAG) or contrasts_with, depends_on, relates_to (lateral).",
+    )
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    rationale: str = Field(default="", description="Reason for this semantic link (required for relates_to).")
 
 
 def _normalize_iso_instant(value: str | None) -> str | None:
@@ -464,12 +497,14 @@ def create_mcp_server(
         max_hops: int | None = None,
         space: str | None = None,
         synthesize: bool = False,
+        use_concepts: bool = False,
     ) -> dict[str, Any]:
         """Retrieve current truth from the knowledge graph (superseded relations excluded).
 
         Fuses multi-hop graph traversal, relation HNSW vector similarity, and PostgreSQL
         full-text search via Reciprocal Rank Fusion (RRF). Pass concrete ``entity_keywords``
         (service, component, or person names) to sharpen entity seeding without extra LLM calls.
+        Set ``use_concepts=True`` to include semantic concept overlay bridging and dossiers.
         """
         if synthesize and not cfg.autonomous_llm_enabled:
             raise ValueError(
@@ -496,6 +531,7 @@ def create_mcp_server(
             hl_keywords=hl_kw,
             space=target_space,
             include_superseded=False,
+            use_concepts=use_concepts,
         )
 
         data_res = await rag.query_data(question, param=param)
@@ -508,6 +544,7 @@ def create_mcp_server(
             "entities": [_format_mcp_entity(e) for e in data.get("entities", [])],
             "chunks": [_format_mcp_chunk(c) for c in data.get("chunks", [])],
             "communities": data.get("communities", []),
+            "concepts": data.get("concepts", []),
             "metadata": data_res.get("metadata", {}),
         }
         if synthesize:
@@ -525,12 +562,15 @@ def create_mcp_server(
         theme_keywords: list[str] | None = None,
         top_k: int = 8,
         space: str | None = None,
+        use_concepts: bool = False,
     ) -> dict[str, Any]:
         """Bi-temporal time-travel & audit query over valid time and/or belief time.
 
         Supply ``as_of`` (e.g. ``'2024-06-01'``) to query facts valid in the world on that
         date, and/or ``as_believed_at`` (an ISO-8601 ``recorded_at_watermark``) to audit
         what this memory store believed at that transaction instant prior to later restatements.
+        When ``use_concepts=True``, concepts act strictly as a temporal-safe semantic bridge
+        with current-state dossiers suppressed.
         """
         norm_as_of = as_of.strip() if (as_of and as_of.strip()) else None
         norm_believed = _normalize_iso_instant(as_believed_at)
@@ -557,6 +597,7 @@ def create_mcp_server(
             ll_keywords=ll_kw,
             hl_keywords=hl_kw,
             space=target_space,
+            use_concepts=use_concepts,
         )
 
         data_res = await rag.query_data(question, param=param)
@@ -573,6 +614,7 @@ def create_mcp_server(
             "entities": [_format_mcp_entity(e) for e in data.get("entities", [])],
             "chunks": [_format_mcp_chunk(c) for c in data.get("chunks", [])],
             "communities": data.get("communities", []),
+            "concepts": data.get("concepts", []),
             "metadata": data_res.get("metadata", {}),
         }
 
@@ -832,6 +874,181 @@ def create_mcp_server(
             "diagnostics": diagnostics,
         }
 
+    # ----------------------------------------------------------- concept tools
+
+    @mcp.tool()
+    async def seed_concepts(
+        concepts: list[ConceptInput],
+        hierarchy: list[ConceptLinkInput] | None = None,
+        associations: list[ConceptLinkInput] | None = None,
+        space: str | None = None,
+    ) -> dict[str, Any]:
+        """Idempotently seed domain concepts, hierarchical DAG links (is_a/part_of), and lateral associations.
+
+        Works without an external LLM key using the active embedding backend.
+        """
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        concept_objs = [
+            Concept(
+                name=c.name,
+                aliases=c.aliases,
+                kind=c.kind,
+                definition=c.definition,
+                scope_in=c.scope_in,
+                scope_out=c.scope_out,
+                origin="seeded",
+                locked=c.locked,
+            )
+            for c in concepts
+        ]
+        hier_objs = [
+            ConceptLink(
+                source=link.source,
+                target=link.target,
+                relation_type=link.relation_type,
+                confidence=link.confidence,
+                rationale=link.rationale,
+                origin="seeded",
+            )
+            for link in (hierarchy or [])
+        ]
+        assoc_objs = [
+            ConceptLink(
+                source=link.source,
+                target=link.target,
+                relation_type=link.relation_type,
+                confidence=link.confidence,
+                rationale=link.rationale,
+                origin="seeded",
+            )
+            for link in (associations or [])
+        ]
+        return await rag.seed_concepts(
+            concept_objs,
+            hierarchy=hier_objs,
+            associations=assoc_objs,
+            space=target_space,
+        )
+
+    @mcp.tool()
+    async def ground_to_concept(
+        target_kind: Literal["entity", "relation"],
+        target_id_or_name: str,
+        concept: str,
+        relation_type: str | None = None,
+        confidence: float = 1.0,
+        rationale: str = "",
+        space: str | None = None,
+    ) -> dict[str, Any]:
+        """Attach an existing entity (by name or ID) or relation (by ID) directly to a Concept."""
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        if target_kind == "entity":
+            return await rag.ground_entity_to_concept(
+                target_id_or_name,
+                concept,
+                relation_type=relation_type or "instance_of",
+                confidence=confidence,
+                rationale=rationale,
+                origin="seeded",
+                space=target_space,
+            )
+        return await rag.ground_relation_to_concept(
+            target_id_or_name,
+            concept,
+            relation_type=relation_type or "supports",
+            confidence=confidence,
+            rationale=rationale,
+            origin="seeded",
+            space=target_space,
+        )
+
+    @mcp.tool()
+    async def build_concepts(
+        space: str | None = None,
+        synthesize_dossiers: bool = False,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Run the 3-stage semantic concept induction, grounding, DAG wiring, and optional dossier build.
+
+        Requires autonomous LLM mode (OPENAI_API_KEY). In zero-key mode, use ``seed_concepts``
+        and ``ground_to_concept`` instead.
+        """
+        if not cfg.autonomous_llm_enabled:
+            raise ValueError(
+                "build_concepts requires OPENAI_API_KEY (autonomous LLM mode). "
+                "In zero-key host-agent mode, use seed_concepts and ground_to_concept instead."
+            )
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        return await rag.build_concepts(
+            space=target_space,
+            synthesize_dossiers=synthesize_dossiers,
+            force=force,
+        )
+
+    @mcp.tool()
+    async def list_concepts(
+        space: str | None = None,
+        kind: str | None = None,
+        origin: str | None = None,
+        include_dormant: bool = False,
+    ) -> dict[str, Any]:
+        """List semantic concepts in the active space (or realm when concept_scope='realm')."""
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        rows = await rag.list_concepts(
+            space=target_space,
+            include_dormant=include_dormant,
+            kind=kind,
+            origin=origin,
+        )
+        return {
+            "realm": cfg.realm,
+            "space": target_space,
+            "count": len(rows),
+            "concepts": rows,
+        }
+
+    @mcp.tool()
+    async def inspect_concept(
+        name_or_id: str,
+        include_grounding: bool = True,
+        include_dormant: bool = False,
+        space: str | None = None,
+    ) -> dict[str, Any]:
+        """Inspect one semantic concept, including its DAG parents/children, lateral links, dossier, and grounding."""
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        res = await rag.get_concept(
+            name_or_id,
+            include_grounding=include_grounding,
+            include_dormant=include_dormant,
+            space=target_space,
+        )
+        if res is None:
+            return {"found": False, "concept": None}
+        return {"found": True, "concept": res}
+
+    @mcp.tool()
+    async def get_concept_hierarchy(
+        space: str | None = None,
+        include_dormant: bool = False,
+    ) -> dict[str, Any]:
+        """Return the full semantic concept DAG (roots, nodes, hierarchy edges, and lateral associations)."""
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        tree = await rag.get_concept_hierarchy(
+            space=target_space,
+            include_dormant=include_dormant,
+        )
+        return {
+            "realm": cfg.realm,
+            "space": target_space,
+            **tree,
+        }
+
     # --------------------------------------------------------------- resources
 
     @mcp.resource(
@@ -891,6 +1108,24 @@ def create_mcp_server(
     async def resource_memory_communities() -> str:
         rag = await mgr.get_rag()
         tree = await rag.get_community_tree(space=cfg.default_space)
+        return json.dumps(
+            {
+                "realm": cfg.realm,
+                "space": cfg.default_space,
+                **tree,
+            },
+            indent=2,
+        )
+
+    @mcp.resource(
+        "memory://concepts",
+        name="memory_concepts",
+        description="Semantic concept overlay DAG (roots, nodes, hierarchy, and lateral associations).",
+        mime_type="application/json",
+    )
+    async def resource_memory_concepts() -> str:
+        rag = await mgr.get_rag()
+        tree = await rag.get_concept_hierarchy(space=cfg.default_space)
         return json.dumps(
             {
                 "realm": cfg.realm,

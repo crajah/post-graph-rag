@@ -947,6 +947,15 @@ def on_wire(ev: WireBytesEvent) -> None:
 rag = GraphRAG(config, on_usage=on_usage, on_wire_bytes=on_wire)
 ```
 
+### Semantic Concept Overlay (`seed_concepts`, `build_concepts`, `use_concepts`)
+
+`post-graph-rag` supports a strictly additive, pay-for-what-you-use **Semantic Concept Overlay** above the base bi-temporal graph:
+
+- **Three-layer Concept nodes (`concepts`):** core identity and boundaries (`name`, `aliases`, `kind`, `definition`, `scope_in`, `scope_out`, `origin`, `locked`, `depth`), zero-LLM-cost deterministic telemetry (`entity_count`, active/negated/superseded relation counts, transitive `document_count`, temporal span, `salience`, `dirty`), and opt-in corpus-grounded dossiers (`summary`, `key_claims`, `tensions`, `temporal_evolution`, `attributes`).
+- **Typed edge overlay (5 lean edge tables):** `concept_hierarchy` (`is_a` / `part_of`, polyhierarchy DAG enforced acyclic via `check_cycle=True`), `concept_associations` (`contrasts_with` / `depends_on` / `relates_to` with required rationale), `entity_concepts` (`instance_of` / `exemplifies` / `implements`), `relation_concepts` (`supports` / `contradicts`), and auto-refreshed `community_concepts` (`covers`).
+- **Lifecycle & scoping:** Seed canonical domain ontologies via `rag.seed_concepts(...)` (with `locked=True` so induction enriches dossiers without overwriting curated definitions), run incremental 3-stage `await rag.build_concepts(synthesize_dossiers=True)` (cluster-first induction + alias dedup, vector-shortlisted grounding + DAG wiring, dirty-only dossier synthesis), and choose `concept_scope="space"` (default `(realm, space)` isolation) or `concept_scope="realm"` (realm-wide).
+- **Bi-temporal safety:** Opt-in at query time via `QueryParam(use_concepts=True)` or `RAGConfig(use_concepts=True)`. On `as_of` / `as_believed_at` queries, pre-synthesized current-state dossiers are automatically suppressed so future facts never leak into historical audits; concepts act purely as a semantic bridge whose traversed evidence passes through `_valid_at` / `_known_at` filters.
+
 ---
 
 ## 🗄️ PostgreSQL Database Schema
@@ -958,10 +967,13 @@ rag = GraphRAG(config, on_usage=on_usage, on_wire_bytes=on_wire)
 | `documents` | Vertex Table | `id`, `payload`, `embedding` (`vector`) | Stores raw text chunks and `DocumentMetadata` payloads |
 | `entities` | Vertex Table | `id`, `payload`, `embedding` (`vector`) | Canonical entity nodes (`name`, `type`, `description`, `aliases`) |
 | `communities` | Vertex Table | `id`, `payload`, `embedding` (`vector`) | Leiden community summary reports with promoted `level` |
+| `concepts` | Vertex Table | `id`, `payload`, `embedding` (`vector`) | Semantic concept overlay nodes with promoted `depth`, `origin`, `kind`, `dirty` |
 | `realm_metadata` | Vertex Table | `id`, `payload` | Realm-level metadata including `(embedding_model, embedding_dim)` fingerprint |
 | `relations` | Edge Table | `from_id`, `to_id`, `relation_type`, `payload`, `embedding` | Directed entity-to-entity triples with bi-temporal & supersession stamps |
 | `doc_mentions` | Edge Table | `from_id`, `to_id`, `relation_type` | Directed edges connecting document chunks to mentioned entities |
 | `community_members` / `community_children` | Edge Tables | `from_id`, `to_id`, `relation_type` | Links entities to leaf communities and child communities to parent themes |
+| `concept_hierarchy` / `concept_associations` | Edge Tables | `from_id`, `to_id`, `relation_type` | Acyclic concept DAG (`is_a`, `part_of`) and lateral semantic links (`contrasts_with`, `depends_on`, `relates_to`) |
+| `entity_concepts` / `relation_concepts` / `community_concepts` | Edge Tables | `from_id`, `to_id`, `relation_type` | Multi-layer grounding edges attaching entities, stance-typed relations, and communities to concepts |
 | `{table}_audit` | Audit Table | `audit_id`, `action`, `changed_by`, `changed_at` | Automatic shadow audit logging for all graph mutations |
 | `{table}_data` | History Table | `data_id`, `payload`, `timestamp`, `embedding` | Append-only historical records for vertices and edges |
 

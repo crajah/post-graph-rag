@@ -10,6 +10,7 @@ from post_graph import Vertex, WireBytesCallback
 
 from post_graph_rag.chunking import make_paragraph_chunker
 from post_graph_rag.communities import default_detector, group_by_community
+from post_graph_rag.concepts import ConceptBuilder, concept_embed_text
 from post_graph_rag.config import RAGConfig, _validate_sync_callback
 from post_graph_rag.errors import EmbeddingError, ExtractionError, RAGError
 from post_graph_rag.extractor import (
@@ -21,6 +22,10 @@ from post_graph_rag.extractor import (
 from post_graph_rag.graph_store import RAGGraphStore
 from post_graph_rag.llm import LLMService, RagLlmUsageCallback
 from post_graph_rag.models import (
+    CONCEPT_ASSOCIATION_RELATIONS,
+    CONCEPT_HIERARCHY_RELATIONS,
+    Concept,
+    ConceptLink,
     DocumentContext,
     DocumentMetadata,
     DocumentStats,
@@ -222,6 +227,7 @@ class GraphRAG:
             on_wire_bytes=on_wire_bytes,
             track_wire_bytes=track_wire_bytes,
         )
+        self.concept_builder = ConceptBuilder(self.store, self.llm, self.config)
 
     def set_functional_predicates(self, preds: Set[str]) -> None:
         """Replace active functional predicates on both config and extractor."""
@@ -980,6 +986,52 @@ class GraphRAG:
             except Exception as e:
                 structure_errors.append(e)
 
+        if superseded:
+            try:
+                await self.store.mark_concepts_dirty_for_items(
+                    relation_ids=[str(s) for s in superseded],
+                    space=target_space,
+                    refresh_dormancy=True,
+                )
+            except Exception as e:
+                logger.debug("Concept dirty refresh after supersession skipped: %s", e)
+
+        if self.config.auto_ground_on_index and (mentioned or added_relations):
+            try:
+                self.concept_builder.llm = self.llm
+                ent_items = [
+                    {
+                        "id": str(v.id),
+                        "kind": "entity",
+                        "name": (v.payload or {}).get("name", ""),
+                        "type": (v.payload or {}).get("type", "Concept"),
+                        "description": (v.payload or {}).get("description", ""),
+                        "embedding": list(v.embedding) if v.embedding is not None else None,
+                    }
+                    for v in mentioned.values()
+                ]
+                ent_names = {str(v.id): (v.payload or {}).get("name", str(v.id)) for v in mentioned.values()}
+                rel_items = [
+                    {
+                        "id": str(re_obj.id),
+                        "kind": "relation",
+                        "from_id": str(re_obj.from_id),
+                        "to_id": str(re_obj.to_id),
+                        "src_name": ent_names.get(str(re_obj.from_id), str(re_obj.from_id)),
+                        "tgt_name": ent_names.get(str(re_obj.to_id), str(re_obj.to_id)),
+                        "predicate": re_obj.relation_type,
+                        "description": (re_obj.payload or {}).get("description", ""),
+                        "negated": bool((re_obj.payload or {}).get("negated", False)),
+                        "embedding": list(re_obj.embedding) if re_obj.embedding is not None else None,
+                    }
+                    for re_obj in added_relations
+                ]
+                await self.concept_builder.auto_ground_items(
+                    ent_items, rel_items, space=target_space
+                )
+            except Exception as e:
+                structure_errors.append(e)
+
         if structure_errors:
             logger.warning(
                 "Chunk %s stored, but %d of its structural writes failed; a re-index "
@@ -1127,6 +1179,14 @@ class GraphRAG:
             levels_built.update(await self._build_community_hierarchy(
                 assignment, edges, built_vertices, target_space))
 
+        concept_bridges = 0
+        try:
+            concept_bridges = await self.store.refresh_community_concept_bridges(
+                space=target_space
+            )
+        except Exception as e:
+            logger.debug("Community-to-concept bridge refresh skipped: %s", e)
+
         return {
             "communities": sum(levels_built.values()),
             "levels": levels_built,
@@ -1134,6 +1194,393 @@ class GraphRAG:
             "detected": len(ordered),
             "entities": len(entities),
             "relations": len(relations),
+            "community_concept_bridges": concept_bridges,
+        }
+
+    # ---------------------------------------------------------------- concepts
+
+    async def upsert_concept(
+        self,
+        concept: Union[Concept, Dict[str, Any]],
+        space: Optional[str] = None,
+    ) -> Concept:
+        """Create or update a single Concept vertex (embedding it automatically)."""
+        c_obj = concept if isinstance(concept, Concept) else Concept.model_validate(concept)
+        emb = await self.llm.get_embedding(concept_embed_text(c_obj))
+        v = await self.store.upsert_concept(c_obj, emb, space=space)
+        return self.store.vertex_to_concept(v)
+
+    async def link_concepts(
+        self,
+        source: str,
+        target: str,
+        relation_type: str,
+        *,
+        confidence: float = 1.0,
+        rationale: str = "",
+        origin: str = "seeded",
+        space: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Link two concepts via hierarchy (``is_a`` / ``part_of``) or association."""
+        src_v = await self.store.resolve_concept(source, space=space, include_dormant=True)
+        tgt_v = await self.store.resolve_concept(target, space=space, include_dormant=True)
+        if src_v is None:
+            raise ValueError(f"Source concept {source!r} not found.")
+        if tgt_v is None:
+            raise ValueError(f"Target concept {target!r} not found.")
+        rel = (relation_type or "").strip().lower()
+        if rel in CONCEPT_HIERARCHY_RELATIONS:
+            edge = await self.store.link_concept_hierarchy(
+                str(src_v.id),
+                str(tgt_v.id),
+                rel,
+                confidence=confidence,
+                rationale=rationale,
+                origin=origin,
+                space=space,
+            )
+            await self.store.recompute_concept_depths(space=space)
+            edge_kind = "hierarchy"
+        elif rel in CONCEPT_ASSOCIATION_RELATIONS:
+            edge = await self.store.link_concept_association(
+                str(src_v.id),
+                str(tgt_v.id),
+                rel,
+                confidence=confidence,
+                rationale=rationale,
+                origin=origin,
+                space=space,
+            )
+            edge_kind = "association"
+        else:
+            raise ValueError(
+                f"Unknown concept link relation_type {relation_type!r}. Expected one of "
+                f"{CONCEPT_HIERARCHY_RELATIONS + CONCEPT_ASSOCIATION_RELATIONS}."
+            )
+        return {
+            "edge_id": str(edge.id),
+            "kind": edge_kind,
+            "source_id": str(src_v.id),
+            "target_id": str(tgt_v.id),
+            "relation_type": rel,
+        }
+
+    async def ground_entity_to_concept(
+        self,
+        entity_id_or_name: str,
+        concept_id_or_name: str,
+        relation_type: str = "instance_of",
+        *,
+        confidence: float = 1.0,
+        rationale: str = "",
+        origin: str = "seeded",
+        space: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Attach a concrete entity (by ID or name) to a Concept."""
+        raw_ent = str(entity_id_or_name or "").strip()
+        ent_v = None
+        if raw_ent.isdigit():
+            ent_v = await self.store.client.get_vertex(
+                "entities", realm=self.store.realm, vertex_id=raw_ent, include_embedding=False
+            )
+        if ent_v is None:
+            ent_v = await self.store.find_entity_by_name(
+                raw_ent, space=self.store.resolve_concept_data_space(space)
+            )
+        if ent_v is None:
+            raise ValueError(f"Entity {entity_id_or_name!r} not found.")
+        c_v = await self.store.resolve_concept(concept_id_or_name, space=space, include_dormant=True)
+        if c_v is None:
+            raise ValueError(f"Concept {concept_id_or_name!r} not found.")
+        edge = await self.store.ground_entity_to_concept(
+            str(ent_v.id),
+            str(c_v.id),
+            relation_type,
+            confidence=confidence,
+            rationale=rationale,
+            origin=origin,
+            space=space,
+        )
+        return {
+            "edge_id": str(edge.id),
+            "entity_id": str(ent_v.id),
+            "concept_id": str(c_v.id),
+            "relation_type": edge.relation_type,
+        }
+
+    async def ground_relation_to_concept(
+        self,
+        relation_id: str,
+        concept_id_or_name: str,
+        relation_type: str = "supports",
+        *,
+        confidence: float = 1.0,
+        rationale: str = "",
+        origin: str = "seeded",
+        space: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Attach a concrete relation edge (by ID) to a Concept with stance ``supports`` or ``contradicts``."""
+        c_v = await self.store.resolve_concept(concept_id_or_name, space=space, include_dormant=True)
+        if c_v is None:
+            raise ValueError(f"Concept {concept_id_or_name!r} not found.")
+        edge = await self.store.ground_relation_to_concept(
+            str(relation_id),
+            str(c_v.id),
+            relation_type,
+            confidence=confidence,
+            rationale=rationale,
+            origin=origin,
+            space=space,
+        )
+        return {
+            "edge_id": str(edge.id),
+            "relation_id": str(relation_id),
+            "concept_id": str(c_v.id),
+            "relation_type": edge.relation_type,
+        }
+
+    async def seed_concepts(
+        self,
+        concepts: Sequence[Union[Concept, Dict[str, Any]]],
+        hierarchy: Optional[Sequence[Union[ConceptLink, Dict[str, Any]]]] = None,
+        associations: Optional[Sequence[Union[ConceptLink, Dict[str, Any]]]] = None,
+        *,
+        space: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Idempotently seed a domain concept ontology (concepts, DAG hierarchy, lateral links)."""
+        seeded_ids: Dict[str, str] = {}
+        for item in concepts:
+            c_obj = item if isinstance(item, Concept) else Concept.model_validate(item)
+            if not c_obj.origin:
+                c_obj = c_obj.model_copy(update={"origin": "seeded"})
+            else:
+                c_obj = c_obj.model_copy(update={"origin": "seeded"})
+            stored = await self.upsert_concept(c_obj, space=space)
+            if stored.id is not None:
+                seeded_ids[stored.name] = stored.id
+
+        hier_count = 0
+        for link in hierarchy or []:
+            l_obj = link if isinstance(link, ConceptLink) else ConceptLink.model_validate(link)
+            await self.link_concepts(
+                l_obj.source,
+                l_obj.target,
+                l_obj.relation_type,
+                confidence=l_obj.confidence,
+                rationale=l_obj.rationale,
+                origin="seeded",
+                space=space,
+            )
+            hier_count += 1
+
+        assoc_count = 0
+        for link in associations or []:
+            l_obj = link if isinstance(link, ConceptLink) else ConceptLink.model_validate(link)
+            await self.link_concepts(
+                l_obj.source,
+                l_obj.target,
+                l_obj.relation_type,
+                confidence=l_obj.confidence,
+                rationale=l_obj.rationale,
+                origin="seeded",
+                space=space,
+            )
+            assoc_count += 1
+
+        if hier_count > 0:
+            await self.store.recompute_concept_depths(space=space)
+        await self.store.refresh_concept_telemetry_and_dormancy(
+            concept_ids=list(seeded_ids.values()), space=space
+        )
+        return {
+            "concepts_seeded": len(seeded_ids),
+            "concept_ids": seeded_ids,
+            "hierarchy_links": hier_count,
+            "association_links": assoc_count,
+        }
+
+    async def build_concepts(
+        self,
+        space: Optional[str] = None,
+        *,
+        synthesize_dossiers: bool = False,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """Run the 3-stage incremental semantic concept induction, grounding, and dossier build."""
+        self.concept_builder.llm = self.llm
+        return await self.concept_builder.build(
+            space=space,
+            synthesize_dossiers=synthesize_dossiers,
+            force=force,
+        )
+
+    async def list_concepts(
+        self,
+        space: Optional[str] = None,
+        *,
+        include_dormant: bool = False,
+        kind: Optional[str] = None,
+        origin: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """List concepts in the resolved concept scope as structured dicts."""
+        vertices = await self.store.list_concepts(
+            space=space,
+            include_dormant=include_dormant,
+            kind=kind,
+            origin=origin,
+        )
+        out = [self.store.vertex_to_concept(v).model_dump() for v in vertices]
+        out.sort(key=lambda c: (c["depth"], -c["telemetry"]["salience"], c["name"].lower()))
+        return out
+
+    async def get_concept(
+        self,
+        name_or_id: str,
+        *,
+        include_grounding: bool = True,
+        include_dormant: bool = False,
+        space: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Inspect one concept including its hierarchy parents/children, lateral links, and grounding."""
+        v = await self.store.resolve_concept(
+            name_or_id, space=space, include_dormant=include_dormant
+        )
+        if v is None:
+            return None
+        concept = self.store.vertex_to_concept(v)
+        cid = str(v.id)
+        all_concepts = {
+            str(cv.id): self.store.vertex_to_concept(cv)
+            for cv in await self.store.list_concepts(space=space, include_dormant=True)
+        }
+        hier_edges = await self.store.get_concept_hierarchy_edges(space=space)
+        assoc_edges = await self.store.get_concept_association_edges(space=space)
+
+        parents = []
+        children = []
+        for e in hier_edges:
+            if str(e.from_id) == cid and str(e.to_id) in all_concepts:
+                par = all_concepts[str(e.to_id)]
+                parents.append({
+                    "id": par.id,
+                    "name": par.name,
+                    "relation_type": e.relation_type,
+                    "confidence": float((e.payload or {}).get("confidence", 1.0)),
+                    "rationale": str((e.payload or {}).get("rationale") or ""),
+                })
+            elif str(e.to_id) == cid and str(e.from_id) in all_concepts:
+                ch = all_concepts[str(e.from_id)]
+                children.append({
+                    "id": ch.id,
+                    "name": ch.name,
+                    "relation_type": e.relation_type,
+                    "confidence": float((e.payload or {}).get("confidence", 1.0)),
+                    "rationale": str((e.payload or {}).get("rationale") or ""),
+                })
+
+        associations = []
+        for e in assoc_edges:
+            if str(e.from_id) == cid and str(e.to_id) in all_concepts:
+                other = all_concepts[str(e.to_id)]
+                associations.append({
+                    "id": other.id,
+                    "name": other.name,
+                    "relation_type": e.relation_type,
+                    "direction": "out",
+                    "confidence": float((e.payload or {}).get("confidence", 1.0)),
+                    "rationale": str((e.payload or {}).get("rationale") or ""),
+                })
+            elif str(e.to_id) == cid and str(e.from_id) in all_concepts:
+                other = all_concepts[str(e.from_id)]
+                associations.append({
+                    "id": other.id,
+                    "name": other.name,
+                    "relation_type": e.relation_type,
+                    "direction": "in",
+                    "confidence": float((e.payload or {}).get("confidence", 1.0)),
+                    "rationale": str((e.payload or {}).get("rationale") or ""),
+                })
+
+        res: Dict[str, Any] = {
+            **concept.model_dump(),
+            "parents": parents,
+            "children": children,
+            "associations": associations,
+        }
+        if include_grounding:
+            grounding = await self.store.get_concept_grounding(
+                cid, space=space, include_dormant=include_dormant, include_superseded=True
+            )
+            res["grounding"] = {
+                "entities": grounding["entities"],
+                "relations": [
+                    {k: val for k, val in r.items() if k not in ("edge", "from_vertex", "to_vertex")}
+                    for r in grounding["relations"]
+                ],
+                "communities": grounding["communities"],
+                "document_ids": grounding["document_ids"],
+            }
+        return res
+
+    async def get_concept_hierarchy(
+        self,
+        space: Optional[str] = None,
+        *,
+        include_dormant: bool = False,
+    ) -> Dict[str, Any]:
+        """Return the full concept DAG (roots, nodes, hierarchy edges, and lateral associations)."""
+        vertices = await self.store.list_concepts(space=space, include_dormant=include_dormant)
+        by_id = {str(v.id): self.store.vertex_to_concept(v) for v in vertices}
+        hier_edges = await self.store.get_concept_hierarchy_edges(space=space)
+        assoc_edges = await self.store.get_concept_association_edges(space=space)
+
+        has_parent: Set[str] = set()
+        hierarchy = []
+        for e in hier_edges:
+            fid, tid = str(e.from_id), str(e.to_id)
+            if fid in by_id and tid in by_id:
+                has_parent.add(fid)
+                ep = e.payload or {}
+                hierarchy.append({
+                    "source_id": fid,
+                    "source_name": by_id[fid].name,
+                    "target_id": tid,
+                    "target_name": by_id[tid].name,
+                    "relation_type": e.relation_type,
+                    "confidence": float(ep.get("confidence", 1.0)),
+                    "rationale": str(ep.get("rationale") or ""),
+                })
+
+        associations = []
+        for e in assoc_edges:
+            fid, tid = str(e.from_id), str(e.to_id)
+            if fid in by_id and tid in by_id:
+                ep = e.payload or {}
+                associations.append({
+                    "source_id": fid,
+                    "source_name": by_id[fid].name,
+                    "target_id": tid,
+                    "target_name": by_id[tid].name,
+                    "relation_type": e.relation_type,
+                    "confidence": float(ep.get("confidence", 1.0)),
+                    "rationale": str(ep.get("rationale") or ""),
+                })
+
+        roots = [
+            by_id[cid].model_dump()
+            for cid in sorted(by_id, key=lambda k: by_id[k].name.lower())
+            if cid not in has_parent
+        ]
+        nodes = [
+            by_id[cid].model_dump()
+            for cid in sorted(by_id, key=lambda k: (by_id[k].depth, by_id[k].name.lower()))
+        ]
+        return {
+            "concept_scope": self.config.concept_scope,
+            "roots": roots,
+            "nodes": nodes,
+            "hierarchy": hierarchy,
+            "associations": associations,
         }
 
     async def _build_community_hierarchy(self, assignment, edges,
@@ -1265,7 +1712,7 @@ class GraphRAG:
             return {
                 "status": "success",
                 "message": "Direct query (bypass mode)",
-                "data": {"entities": [], "relationships": [], "chunks": [], "references": [], "communities": []},
+                "data": {"entities": [], "relationships": [], "chunks": [], "references": [], "communities": [], "concepts": []},
                 "metadata": {"query_mode": mode, "keywords": {"high_level": [], "low_level": []}}
             }
 
@@ -1404,13 +1851,36 @@ class GraphRAG:
             # exist they carry the corpus-level answer and relations are support.
             graph_triples.extend(await self._global_relations(p, query_vec, target_space))
 
-        # Each channel is filtered and ordered on its own terms — traversal by
-        # hop distance, relation search by similarity, lexical by ts_rank — and
-        # then combined. Ranking a pooled set by any single score would hand
-        # every slot to whichever channel that score belongs to.
+        use_concepts = p.use_concepts if p.use_concepts is not None else self.config.use_concepts
+        concepts_data: List[Dict[str, Any]] = []
+        concept_triples: List[Dict[str, Any]] = []
+        if use_concepts:
+            concepts_data, concept_triples, bridged_entities = await self._retrieve_concepts(
+                question=question,
+                query_vec=query_vec,
+                p=p,
+                target_space=target_space,
+                matched_entity_ids=[str(v.id) for v, _ in similar_entities],
+                direction=direction,
+            )
+            if bridged_entities:
+                have_eids = {str(v.id) for v, _ in similar_entities}
+                for bv in bridged_entities:
+                    if str(bv.id) not in have_eids:
+                        have_eids.add(str(bv.id))
+                        similar_entities.append((bv, 0.5))
+                        node_distances.setdefault(bv.id, 1)
+
+        # Each channel is filtered and ordered on its own terms: traversal by
+        # hop distance, relation search by similarity, lexical by ts_rank, and
+        # concept-bridged evidence by semantic match, then combined.
         traversed = self._filter_temporal(self._dedupe_triples(graph_triples), p)
         seeded = self._filter_temporal(relation_seeded, p, sort=False)
         lexical = self._filter_temporal(relation_lexical, p, sort=False)
+        concept_filtered = (
+            self._filter_temporal(self._dedupe_triples(concept_triples), p, sort=False)
+            if concept_triples else []
+        )
 
         if self.config.merge_strategy == "rrf":
             # Fusion, not a fixed share: a relation several channels agree on
@@ -1419,13 +1889,18 @@ class GraphRAG:
             # to an existing list buries it behind entries the token budget
             # truncates.
             graph_triples = self._dedupe_triples(
-                self._merge_by_rrf([c for c in (traversed, seeded, lexical) if c]))
+                self._merge_by_rrf(
+                    [c for c in (traversed, seeded, lexical, concept_filtered) if c]
+                )
+            )
         else:
             # The earlier fixed-share interleave. Kept because every measurement
             # in evaluation/README.md before RRF was taken against it, and it
             # ignores the lexical channel by construction.
-            graph_triples = self._dedupe_triples(self._merge_by_quota(
-                traversed, seeded, self.config.relation_seed_quota))
+            merged_base = self._merge_by_quota(
+                traversed, seeded, self.config.relation_seed_quota
+            )
+            graph_triples = self._dedupe_triples(merged_base + concept_filtered)
 
         # Reranking runs after the merge and before truncation, which is the
         # only point where every channel's candidates sit in one order and none
@@ -1481,7 +1956,8 @@ class GraphRAG:
                 "relationships": graph_triples,
                 "chunks": formatted_chunks,
                 "references": references,
-                "communities": communities
+                "communities": communities,
+                "concepts": concepts_data,
             },
             "metadata": {
                 "query_mode": mode,
@@ -1493,10 +1969,210 @@ class GraphRAG:
                     "total_entities_found": len(similar_entities),
                     "total_relations_found": len(graph_triples),
                     "final_chunks_count": len(similar_docs),
-                    "communities_found": len(communities)
+                    "communities_found": len(communities),
+                    "concepts_found": len(concepts_data),
                 }
             }
         }
+
+    async def _retrieve_concepts(
+        self,
+        *,
+        question: str,
+        query_vec: List[float],
+        p: QueryParam,
+        target_space: str,
+        matched_entity_ids: Sequence[str],
+        direction: str,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Vertex]]:
+        """Retrieve matching Concepts, bridge down to grounded evidence, and enforce temporal safety."""
+        is_temporal = bool(p.as_of or p.as_believed_at)
+        max_depth = (
+            p.concept_max_depth
+            if p.concept_max_depth is not None
+            else self.config.concept_max_depth
+        )
+        include_superseded = (
+            p.include_superseded
+            if p.include_superseded is not None
+            else self.config.include_superseded
+        )
+        walk_include_superseded = bool(include_superseded or is_temporal)
+
+        concept_vec = query_vec
+        if p.hl_keywords:
+            concept_vec = await self.llm.get_embedding(
+                f"{question}\nThemes: {', '.join(p.hl_keywords)}"
+            )
+
+        matched_by_id: Dict[str, Tuple[Vertex, float, str]] = {}
+        try:
+            vec_hits = await self.store.search_similar_concepts(
+                concept_vec, top_k=p.top_k, space=target_space, include_dormant=False
+            )
+            for v, dist in vec_hits:
+                matched_by_id[str(v.id)] = (v, float(dist), "vector")
+        except Exception as e:
+            logger.warning("Concept vector search failed (%s); continuing without concepts.", e)
+            return [], [], []
+
+        lex_terms = [question] + list(p.hl_keywords or []) + list(p.ll_keywords or [])
+        for lv in await self.store.search_concepts_lexical(
+            lex_terms, top_k=p.top_k, space=target_space, include_dormant=False
+        ):
+            lvid = str(lv.id)
+            if lvid not in matched_by_id:
+                matched_by_id[lvid] = (lv, 0.25, "lexical")
+
+        # 1-hop upward context from concrete entities matched by the query.
+        if matched_entity_ids:
+            ent_links = await self.store.get_concepts_for_entities(
+                matched_entity_ids, space=target_space
+            )
+            direct_cids = {
+                item["concept_id"]
+                for links in ent_links.values()
+                for item in links
+            }
+            if direct_cids:
+                ancestors_map = await self.store.get_concept_ancestors(
+                    sorted(direct_cids), max_depth=1, space=target_space
+                )
+                upward_cids = set(direct_cids)
+                for ancs in ancestors_map.values():
+                    upward_cids.update(ancs)
+                for ucid in sorted(upward_cids):
+                    if ucid not in matched_by_id:
+                        uv = await self.store.get_concept_by_id(ucid, include_dormant=False)
+                        if uv is not None:
+                            matched_by_id[ucid] = (uv, 0.45, "upward")
+
+        if not matched_by_id:
+            return [], [], []
+
+        ordered_seeds = sorted(
+            matched_by_id.items(),
+            key=lambda kv: (kv[1][1], str((kv[1][0].payload or {}).get("name") or "")),
+        )[: max(p.top_k, 1)]
+        seed_ids = [cid for cid, _ in ordered_seeds]
+
+        descendants_map = await self.store.get_concept_descendants(
+            seed_ids, max_depth=max_depth, space=target_space
+        )
+        all_concepts_map = {
+            str(cv.id): self.store.vertex_to_concept(cv)
+            for cv in await self.store.list_concepts(space=target_space, include_dormant=False)
+        }
+        assoc_edges = await self.store.get_concept_association_edges(space=target_space)
+        hier_edges = await self.store.get_concept_hierarchy_edges(space=target_space)
+
+        parents_by_cid: Dict[str, List[str]] = {}
+        for he in hier_edges:
+            fid, tid = str(he.from_id), str(he.to_id)
+            if tid in all_concepts_map:
+                parents_by_cid.setdefault(fid, []).append(all_concepts_map[tid].name)
+
+        assocs_by_cid: Dict[str, List[Dict[str, Any]]] = {}
+        for ae in assoc_edges:
+            fid, tid = str(ae.from_id), str(ae.to_id)
+            ap = ae.payload or {}
+            if fid in all_concepts_map and tid in all_concepts_map:
+                assocs_by_cid.setdefault(fid, []).append({
+                    "target_id": tid,
+                    "target_name": all_concepts_map[tid].name,
+                    "relation_type": ae.relation_type,
+                    "direction": "out",
+                    "rationale": str(ap.get("rationale") or ""),
+                })
+                assocs_by_cid.setdefault(tid, []).append({
+                    "target_id": fid,
+                    "target_name": all_concepts_map[fid].name,
+                    "relation_type": ae.relation_type,
+                    "direction": "in",
+                    "rationale": str(ap.get("rationale") or ""),
+                })
+
+        # Walk down from each seed concept to grounded entities & relations.
+        traverse_cids: List[str] = []
+        seen_cids: Set[str] = set()
+        for sid in seed_ids:
+            for cid in [sid] + list(descendants_map.get(sid, [])):
+                if cid not in seen_cids and cid in all_concepts_map:
+                    seen_cids.add(cid)
+                    traverse_cids.append(cid)
+
+        bridged_entity_ids: Set[str] = set()
+        concept_triples: List[Dict[str, Any]] = []
+        for cid in traverse_cids:
+            grounding = await self.store.get_concept_grounding(
+                cid,
+                space=target_space,
+                include_dormant=False,
+                include_superseded=walk_include_superseded,
+            )
+            for ent in grounding["entities"]:
+                bridged_entity_ids.add(str(ent["id"]))
+            for rel in grounding["relations"]:
+                concept_triples.append(
+                    self._format_triple(rel["edge"], rel["from_vertex"], rel["to_vertex"], hops=1)
+                )
+
+        bridged_entities: List[Vertex] = []
+        if bridged_entity_ids:
+            bridged_entities = await self.store.client.get_vertices_by_ids(
+                "entities",
+                realm=self.store.realm,
+                vertex_ids=sorted(bridged_entity_ids),
+                include_embedding=False,
+            )
+            walk_as_of = None if is_temporal else p.as_of
+            for bv in bridged_entities:
+                for edge, source, target, hops in await self.store.get_neighborhood(
+                    bv.id,
+                    max_hops=1,
+                    space=self.store.resolve_concept_data_space(target_space),
+                    as_of=walk_as_of,
+                    include_superseded=walk_include_superseded,
+                    max_edges=max(10, self.config.max_relation_edges // 2),
+                    direction=direction,
+                ):
+                    concept_triples.append(self._format_triple(edge, source, target, hops=hops + 1))
+
+        formatted_concepts: List[Dict[str, Any]] = []
+        for sid, (v, dist, source_kind) in ordered_seeds:
+            c = self.store.vertex_to_concept(v)
+            desc_names = [
+                all_concepts_map[did].name
+                for did in descendants_map.get(sid, [])
+                if did in all_concepts_map
+            ]
+            # Strict bi-temporal safety: never leak current-state dossiers into historical queries.
+            dossier_dict = (
+                None
+                if is_temporal
+                else (c.dossier.model_dump() if c.dossier is not None else None)
+            )
+            formatted_concepts.append({
+                "concept_id": str(v.id),
+                "name": c.name,
+                "aliases": c.aliases,
+                "kind": c.kind,
+                "definition": c.definition,
+                "scope_in": c.scope_in,
+                "scope_out": c.scope_out,
+                "origin": c.origin,
+                "depth": c.depth,
+                "parents": parents_by_cid.get(sid, []),
+                "descendants": desc_names,
+                "associations": assocs_by_cid.get(sid, []),
+                "telemetry": c.telemetry.model_dump(),
+                "dossier": dossier_dict,
+                "dossier_suppressed_for_temporal_query": bool(is_temporal and c.dossier is not None),
+                "match_source": source_kind,
+                "distance": float(dist),
+            })
+
+        return formatted_concepts, concept_triples, bridged_entities
 
     async def _retrieve_communities(
         self, query_vec: List[float], p: QueryParam, space: str
@@ -2048,6 +2724,46 @@ class GraphRAG:
             if community_passages else "None"
         )
 
+        concept_passages = []
+        for c in data.get("concepts", []):
+            parts = [f"- Concept {c.get('name')} ({c.get('kind')}): {c.get('definition') or ''}".strip()]
+            if c.get("scope_in"):
+                parts.append(f"  Scope: {c['scope_in']}")
+            if c.get("parents"):
+                parts.append(f"  Parents: {', '.join(c['parents'])}")
+            if c.get("descendants"):
+                parts.append(f"  Sub-concepts: {', '.join(c['descendants'][:8])}")
+            for assoc in (c.get("associations") or [])[:6]:
+                rat = f" ({assoc['rationale']})" if assoc.get("rationale") else ""
+                parts.append(
+                    f"  {assoc.get('relation_type')}: {assoc.get('target_name')}{rat}"
+                )
+            dossier = c.get("dossier")
+            if isinstance(dossier, dict):
+                if dossier.get("summary"):
+                    parts.append(f"  Summary: {dossier['summary']}")
+                for cl in (dossier.get("key_claims") or [])[:5]:
+                    parts.append(f"  Claim: {cl.get('claim', '')}")
+                for tn in (dossier.get("tensions") or [])[:4]:
+                    parts.append(f"  Tension: {tn.get('summary', '')}")
+                if dossier.get("temporal_evolution"):
+                    parts.append(f"  Evolution: {dossier['temporal_evolution']}")
+            concept_passages.append("\n".join(parts))
+
+        concept_budget = (
+            p.max_concept_tokens
+            if p.max_concept_tokens is not None
+            else _share(p.max_total_tokens, 4)
+        )
+        concept_context = (
+            _truncate_by_tokens(concept_passages, concept_budget)
+            if concept_passages else ""
+        )
+        concept_section = (
+            f"\nRetrieved Semantic Concepts:\n{concept_context}\n"
+            if concept_context else ""
+        )
+
         doc_context = _truncate_by_tokens(doc_passages, _share(p.max_total_tokens, 2)) if doc_passages else "None"
         entity_context = _truncate_by_tokens(entity_passages, p.max_entity_tokens) if entity_passages else "None"
         graph_context = _truncate_by_tokens(triple_passages, p.max_relation_tokens) if triple_passages else "None"
@@ -2065,7 +2781,7 @@ Your answer should be formatted in: {p.response_type}.
 
 Knowledge Base Themes (summaries of clustered subgraphs):
 {community_context}
-
+{concept_section}
 Retrieved Document Passages:
 {doc_context}
 
@@ -2110,5 +2826,6 @@ Reference Document List:
                 for r in data["relationships"]
             ],
             "retrieved_communities": [c["title"] for c in data.get("communities", [])],
+            "retrieved_concepts": [c["name"] for c in data.get("concepts", [])],
             "references": data["references"]
         }
