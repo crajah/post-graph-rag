@@ -3,6 +3,46 @@
 Releases before 1.13.0 are recorded in the git history and in the GitHub
 releases page; this file starts where the first entry was written.
 
+## 1.27.0
+
+### Added
+
+- **Batched document provenance on retrieval (`crajah/post-graph-rag#16`):**
+  `GraphRAG.query_data()` now supports opt-in `include_provenance` (via
+  `QueryParam.include_provenance` or `RAGConfig.include_provenance` /
+  `RAG_INCLUDE_PROVENANCE`), attaching sorted, deduplicated
+  `source_doc_keys: list[str]` to every returned entity and relationship via
+  batched set-based queries (`RAGGraphStore.get_entity_source_doc_keys` and
+  `get_relation_source_doc_keys`) with no N+1 round trips.
+- **`UPDATE`-only document tombstoning (`crajah/post-graph-rag#16`):**
+  added `GraphRAG.tombstone_document(doc_key, *, space=None, reason=None)` and
+  `RAGGraphStore.tombstone_document(...)` using strictly `SELECT` and `UPDATE`
+  (zero `DELETE` statements) for least-privilege PostgreSQL roles. Tombstoned
+  chunks are excluded from vector search, mention expansion, dormancy counts,
+  and provenance resolution, while relation sources are withdrawn and sole-source
+  entities become dormant immediately.
+- **Cosine distance and similarity on retrieval results (`crajah/post-graph-rag#19`):**
+  every item in `data["chunks"]` and `data["entities"]` returned by
+  `GraphRAG.query_data()` now exposes `"distance"` (`float | None`) and
+  `"similarity"` (`float(1.0 - distance) | None`), safely handling non-vector
+  rows where distance is `None`.
+- **Upgraded `post-graph` dependency floor to `>=1.20.0`** (incorporating
+  explicit `order_by_numeric`, nested JSONB path `#>>` support, and atomic
+  `unset_keys` key removal).
+
+### Fixed
+
+- **Explicit `metadata["doc_key"]` deduplication (`crajah/post-graph-rag#17`):**
+  `GraphRAG.index_text()` now checks `meta_obj.doc_key or document_key(meta_obj.source, meta_obj.document)`
+  so `skip_unchanged_documents` and re-index replacement match chunks written
+  with an explicit `doc_key`.
+- **Auth and HTTP 402 fail-fast in `LLMService` (`crajah/post-graph-rag#18`):**
+  removed HTTP `402` and credit-exhaustion markers from transient retries, added
+  opt-in `RAGConfig.failover_on_payment_required` (`RAG_FAILOVER_ON_402`), and
+  restricted `chat_completion()` `structured() -> plain()` fallback so `401`,
+  `402`, `403`, and exhausted rate-limit/timeout/deadline errors re-raise
+  immediately instead of triggering a second failover loop.
+
 ## 1.26.0
 
 ### Added
