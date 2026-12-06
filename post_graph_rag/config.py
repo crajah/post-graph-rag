@@ -618,6 +618,19 @@ class RAGConfig:
         default_factory=lambda: float(_env("RAG_AUTO_REINFORCE_SALIENCE_DELTA", "0.15"))
     )
 
+    # Fatal auth/billing handling for LLMService. HTTP 402 / budget exhaustion
+    # never retries the same model; set True only when fallback_models route to
+    # distinct billing keys/providers.
+    failover_on_payment_required: bool = field(
+        default_factory=lambda: _env("RAG_FAILOVER_ON_402", "0").lower() in ("1", "true", "yes")
+    )
+
+    # Attach batched document provenance (`source_doc_keys: list[str]`) to
+    # entities and relationships returned by query_data().
+    include_provenance: bool = field(
+        default_factory=lambda: _env("RAG_INCLUDE_PROVENANCE", "0").lower() in ("1", "true", "yes")
+    )
+
     def __post_init__(self) -> None:
         _validate_sync_callback(self.on_usage, "on_usage")
         _validate_sync_callback(self.on_wire_bytes, "on_wire_bytes")

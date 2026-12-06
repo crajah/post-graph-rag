@@ -47,10 +47,19 @@ RagLlmUsageCallback = Callable[[RagLlmUsageEvent], None]
 _ATTEMPT_VAR: contextvars.ContextVar[int] = contextvars.ContextVar("rag_llm_attempt", default=1)
 
 # Conditions worth retrying or failing over to another model, rather than
-# aborting: rate limits, exhausted credits, and upstream server errors.
-RETRYABLE_STATUS = {402, 408, 409, 425, 429, 500, 502, 503, 504}
+# aborting: rate limits and transient upstream server errors.
+# HTTP 401/402/403 are fatal auth/billing failures and are intentionally excluded.
+RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
+FATAL_AUTH_OR_BILLING_STATUS = {401, 402, 403}
+PAYMENT_REQUIRED_MARKERS = (
+    "run out of credits",
+    "insufficient credits",
+    "payment required",
+    "budget exceeded",
+    "exceeded your current quota",
+)
 RETRYABLE_MARKERS = (
-    "run out of credits", "rate limit", "overloaded", "timeout", "timed out",
+    "rate limit", "overloaded", "timeout", "timed out",
     "temporarily unavailable", "service unavailable", "capacity",
     # Transport-level failures. Concurrent indexing can momentarily exhaust a
     # local router's connection pool, which surfaces as a bare connection error
@@ -61,12 +70,87 @@ RETRYABLE_MARKERS = (
 )
 
 
+def _iter_exc_chain(exc: BaseException):
+    """Yield *exc* and its ``__cause__`` chain without cycling."""
+    seen = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        yield cur
+        cur = getattr(cur, "__cause__", None)
+
+
+def _extract_status_code(exc: BaseException) -> Optional[int]:
+    """Return the first HTTP status code found on *exc* or its ``__cause__`` chain."""
+    for cur in _iter_exc_chain(exc):
+        status = getattr(cur, "status_code", None)
+        if status is None:
+            status = getattr(getattr(cur, "response", None), "status_code", None)
+        if isinstance(status, int):
+            return status
+    return None
+
+
+def _is_payment_required(exc: BaseException) -> bool:
+    """True when *exc* (or its cause) represents HTTP 402 or budget/credit exhaustion."""
+    if _extract_status_code(exc) == 402:
+        return True
+    for cur in _iter_exc_chain(exc):
+        text = str(cur).lower()
+        if any(marker in text for marker in PAYMENT_REQUIRED_MARKERS):
+            return True
+    return False
+
+
+def _is_fatal_auth_or_billing(exc: BaseException) -> bool:
+    """True for HTTP 401, 402, 403 or budget/credit exhaustion across the cause chain."""
+    status = _extract_status_code(exc)
+    if status in FATAL_AUTH_OR_BILLING_STATUS:
+        return True
+    return _is_payment_required(exc)
+
+
 def _is_retryable(exc: Exception) -> bool:
-    status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    if _is_fatal_auth_or_billing(exc):
+        return False
+    status = _extract_status_code(exc)
     if status in RETRYABLE_STATUS:
         return True
     text = str(exc).lower()
     return any(marker in text for marker in RETRYABLE_MARKERS)
+
+
+def _should_fallback_to_plain(exc: BaseException) -> bool:
+    """True only when a structured completion failed due to schema/format incompatibility.
+
+    Never returns True for fatal auth/billing errors (401/402/403) or exhausted
+    transient/rate-limit/timeout/deadline failures so callers do not suffer
+    double retry amplification.
+    """
+    if _is_fatal_auth_or_billing(exc):
+        return False
+    for cur in _iter_exc_chain(exc):
+        if isinstance(cur, Exception) and _is_retryable(cur):
+            return False
+        low = str(cur).lower()
+        if "retry deadline" in low:
+            return False
+    status = _extract_status_code(exc)
+    if status in (400, 422):
+        return True
+    for cur in _iter_exc_chain(exc):
+        if isinstance(cur, (AttributeError, ValueError)):
+            return True
+        cls_name = type(cur).__name__.lower()
+        if "lengthfinishreason" in cls_name or "validation" in cls_name or "parse" in cls_name:
+            return True
+        low = str(cur).lower()
+        if any(
+            tok in low
+            for tok in ("response_format", "json_schema", "structured", "parse", "unsupported")
+        ):
+            return True
+    return False
 
 
 def _is_stream_options_error(exc: Exception) -> bool:
@@ -541,6 +625,14 @@ class LLMService:
                     return result
                 except Exception as e:
                     last = e
+                    if _is_payment_required(e):
+                        if self.config.failover_on_payment_required:
+                            logger.warning(
+                                "%s: model '%s' payment/budget exhausted (%s); failing over to next candidate.",
+                                what, model, str(e)[:160],
+                            )
+                            break
+                        raise LLMError(f"{what} failed for model '{model}': {e}") from e
                     if not _is_retryable(e):
                         raise LLMError(f"{what} failed for model '{model}': {e}") from e
                     logger.warning(
@@ -608,7 +700,12 @@ class LLMService:
                     return parsed
                 logger.warning("Structured output returned no parsed value; retrying unstructured.")
             except Exception as e:
-                logger.warning("Structured output unsupported or exhausted (%s); retrying unstructured.", str(e)[:160])
+                if not _should_fallback_to_plain(e):
+                    raise
+                logger.warning(
+                    "Structured output unsupported or unparseable (%s); retrying unstructured.",
+                    str(e)[:160],
+                )
 
         async def plain(model: str):
             response, headers = await self._call_raw(

@@ -172,6 +172,7 @@ class QueryParam:
     signal_weight: Optional[float] = None       # Multiplicative signal weight in [0, 1] (None = config default)
     min_signal: Optional[float] = None          # Optional floor in [-1, 1] to filter strongly negative items
     include_signals_in_context: Optional[bool] = None  # Include compact decayed signal tags in LLM context
+    include_provenance: Optional[bool] = None   # Attach batched source_doc_keys to entities and relationships
 
 
 @dataclass

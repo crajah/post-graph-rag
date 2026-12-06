@@ -588,13 +588,24 @@ class RAGGraphStore:
 
     # ------------------------------------------------------- document identity
 
-    async def find_document_chunks(self, doc_key: str, space: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def find_document_chunks(
+        self,
+        doc_key: str,
+        space: Optional[str] = None,
+        *,
+        include_tombstoned: bool = False,
+    ) -> List[Dict[str, Any]]:
         """Fetch the stored chunks for a document key, with their content hashes."""
         target_space = space or self.space
         table_ref = self.client._get_table_ref("documents", self.realm)
+        tomb_clause = (
+            ""
+            if include_tombstoned
+            else " AND (payload->>'tombstoned_at') IS NULL AND COALESCE((payload->>'tombstoned')::boolean, false) = false"
+        )
         rows = await self.client._fetch(
             f"SELECT id, payload FROM {table_ref} "
-            f"WHERE realm = $1 AND space = $2 AND payload->>'doc_key' = $3 "
+            f"WHERE realm = $1 AND space = $2 AND payload->>'doc_key' = $3{tomb_clause} "
             f"ORDER BY (payload->>'paragraph')::int NULLS LAST, id",
             self.realm, target_space, doc_key,
         )
@@ -642,7 +653,7 @@ class RAGGraphStore:
         ``doc_key`` alone.
         """
         target_space = space or self.space
-        chunks = await self.find_document_chunks(doc_key, space=target_space)
+        chunks = await self.find_document_chunks(doc_key, space=target_space, include_tombstoned=True)
         if not chunks:
             empty = {"chunks": 0, "mentions": 0, "dormant": 0,
                      "relations_withdrawn": 0, "relations_orphaned": 0}
@@ -701,6 +712,167 @@ class RAGGraphStore:
         if purge_audit:
             receipt["audit_rows_purged"] = audit_rows_purged
         return receipt
+
+    async def tombstone_document(
+        self,
+        doc_key: str,
+        *,
+        space: Optional[str] = None,
+        reason: Optional[str] = None,
+    ) -> Dict[str, int]:
+        """Soft-tombstone a document using strictly SELECT and UPDATE (zero DELETE).
+
+        Designed for least-privilege PostgreSQL roles granted SELECT, INSERT, UPDATE
+        without DELETE privilege:
+        - Marks matching live document chunks with ``tombstoned=True`` and
+          ``tombstoned_at=<utc_iso>`` (excluding them from vector search, mention
+          expansion, and provenance resolution).
+        - Withdraws those chunk IDs from ``relations.payload->'sources'`` via
+          ``_withdraw_relation_sources`` (marking sole-source relations dormant).
+        - Refreshes dormancy on affected entities and concepts (treating mentions
+          from tombstoned documents as inactive).
+        """
+        target_space = space or self.space
+        chunks = await self.find_document_chunks(
+            doc_key, space=target_space, include_tombstoned=False
+        )
+        if not chunks:
+            return {
+                "chunks": 0,
+                "mentions": 0,
+                "dormant": 0,
+                "relations_withdrawn": 0,
+                "relations_orphaned": 0,
+            }
+
+        chunk_ids = [int(c["id"]) for c in chunks]
+        mentions_ref = self.client._get_table_ref("doc_mentions", self.realm)
+        docs_ref = self.client._get_table_ref("documents", self.realm)
+
+        touched = await self.client._fetch(
+            f"SELECT DISTINCT to_id FROM {mentions_ref} WHERE realm = $1 AND from_id = ANY($2::bigint[])",
+            self.realm, chunk_ids,
+        )
+
+        patch: Dict[str, Any] = {
+            "tombstoned": True,
+            "tombstoned_at": _utc_now(),
+        }
+        if reason is not None:
+            patch["tombstone_reason"] = str(reason)
+
+        await self.client._execute(
+            f"UPDATE {docs_ref} SET payload = payload || $1::jsonb "
+            f"WHERE realm = $2 AND id = ANY($3::bigint[])",
+            json.dumps(patch), self.realm, chunk_ids,
+        )
+
+        withdrawn = await self._withdraw_relation_sources(chunk_ids, space=target_space)
+        touched_ids = [str(t["to_id"]) for t in touched]
+        counts = await self._refresh_dormancy(touched_ids, space=target_space)
+        try:
+            await self.mark_concepts_dirty_for_items(
+                entity_ids=touched_ids,
+                space=target_space,
+                refresh_dormancy=True,
+            )
+        except Exception as e:
+            logger.debug("Concept dirty refresh after document tombstone skipped: %s", e)
+
+        return {
+            "chunks": len(chunk_ids),
+            "mentions": len(touched_ids),
+            "dormant": counts["entities_dormant"],
+            "relations_withdrawn": withdrawn,
+            "relations_orphaned": counts["relations_orphaned"],
+        }
+
+    async def get_entity_source_doc_keys(
+        self,
+        entity_ids: Sequence[str],
+        *,
+        space: Optional[str] = None,
+    ) -> Dict[str, List[str]]:
+        """Batch-resolve sorted distinct non-tombstoned ``doc_key`` values per entity ID."""
+        clean_ids: List[int] = []
+        for eid in entity_ids:
+            try:
+                clean_ids.append(int(eid))
+            except (TypeError, ValueError):
+                continue
+        if not clean_ids:
+            return {}
+
+        target_space = space if space is not None else self.space
+        mentions_ref = self.client._get_table_ref("doc_mentions", self.realm)
+        docs_ref = self.client._get_table_ref("documents", self.realm)
+
+        args: List[Any] = [self.realm, list(dict.fromkeys(clean_ids))]
+        space_clause = ""
+        if target_space and target_space != RESERVED_SPACE_ALL:
+            args.append(target_space)
+            space_clause = f" AND d.space = ${len(args)}"
+
+        rows = await self.client._fetch(
+            f"SELECT m.to_id AS entity_id, d.payload->>'doc_key' AS doc_key "
+            f"FROM {mentions_ref} m "
+            f"JOIN {docs_ref} d ON d.realm = m.realm AND d.id = m.from_id "
+            f"WHERE m.realm = $1 AND m.to_id = ANY($2::bigint[]){space_clause} "
+            f"  AND (d.payload->>'tombstoned_at') IS NULL "
+            f"  AND COALESCE((d.payload->>'tombstoned')::boolean, false) = false "
+            f"  AND d.payload->>'doc_key' IS NOT NULL",
+            *args,
+        )
+        grouped: Dict[str, set[str]] = {}
+        for r in rows:
+            dk = r["doc_key"]
+            if dk:
+                grouped.setdefault(str(r["entity_id"]), set()).add(str(dk))
+        return {eid: sorted(keys) for eid, keys in grouped.items()}
+
+    async def get_relation_source_doc_keys(
+        self,
+        edge_ids: Sequence[str],
+        *,
+        space: Optional[str] = None,
+    ) -> Dict[str, List[str]]:
+        """Batch-resolve sorted distinct non-tombstoned ``doc_key`` values per relation ID."""
+        clean_ids: List[int] = []
+        for eid in edge_ids:
+            try:
+                clean_ids.append(int(eid))
+            except (TypeError, ValueError):
+                continue
+        if not clean_ids:
+            return {}
+
+        target_space = space if space is not None else self.space
+        rels_ref = self.client._get_table_ref("relations", self.realm)
+        docs_ref = self.client._get_table_ref("documents", self.realm)
+
+        args: List[Any] = [self.realm, list(dict.fromkeys(clean_ids))]
+        space_clause = ""
+        if target_space and target_space != RESERVED_SPACE_ALL:
+            args.append(target_space)
+            space_clause = f" AND d.space = ${len(args)}"
+
+        rows = await self.client._fetch(
+            f"SELECT r.id AS edge_id, d.payload->>'doc_key' AS doc_key "
+            f"FROM {rels_ref} r "
+            f"JOIN LATERAL jsonb_array_elements_text(COALESCE(r.payload->'sources', '[]'::jsonb)) AS s(val) ON true "
+            f"JOIN {docs_ref} d ON d.realm = r.realm AND d.id::text = s.val "
+            f"WHERE r.realm = $1 AND r.id = ANY($2::bigint[]){space_clause} "
+            f"  AND (d.payload->>'tombstoned_at') IS NULL "
+            f"  AND COALESCE((d.payload->>'tombstoned')::boolean, false) = false "
+            f"  AND d.payload->>'doc_key' IS NOT NULL",
+            *args,
+        )
+        grouped: Dict[str, set[str]] = {}
+        for r in rows:
+            dk = r["doc_key"]
+            if dk:
+                grouped.setdefault(str(r["edge_id"]), set()).add(str(dk))
+        return {eid: sorted(keys) for eid, keys in grouped.items()}
 
     async def _withdraw_relation_sources(self, chunk_ids: List[int], space: Optional[str] = None) -> int:
         """Remove deleted chunks from relation provenance and recompute weight.
@@ -890,11 +1062,15 @@ class RAGGraphStore:
         target_space = space or self.space
         ents_ref = self.client._get_table_ref("entities", self.realm)
         mentions_ref = self.client._get_table_ref("doc_mentions", self.realm)
+        docs_ref = self.client._get_table_ref("documents", self.realm)
 
         rows = await self.client._fetch(
             f"SELECT e.id, e.payload, "
             f"       (SELECT count(*) FROM {mentions_ref} m "
-            f"        WHERE m.realm = e.realm AND m.to_id = e.id) AS mentions "
+            f"        JOIN {docs_ref} d ON d.realm = m.realm AND d.id = m.from_id "
+            f"        WHERE m.realm = e.realm AND m.to_id = e.id "
+            f"          AND (d.payload->>'tombstoned_at') IS NULL "
+            f"          AND COALESCE((d.payload->>'tombstoned')::boolean, false) = false) AS mentions "
             f"FROM {ents_ref} e WHERE e.realm = $1 AND e.space = $2 AND e.id = ANY($3::bigint[])",
             self.realm, target_space, [int(e) for e in entity_ids],
         )
@@ -1809,6 +1985,8 @@ class RAGGraphStore:
             f"       count(*) AS hits "
             f"FROM {mentions_ref} m JOIN {docs_ref} d ON d.realm = m.realm AND d.id = m.from_id "
             f"WHERE m.realm = $1 AND m.to_id = ANY($2::bigint[]){space_clause} "
+            f"  AND (d.payload->>'tombstoned_at') IS NULL "
+            f"  AND COALESCE((d.payload->>'tombstoned')::boolean, false) = false "
             f"GROUP BY d.realm, d.id, d.space, d.fqid, d.payload, d.created_at, d.updated_at "
             f"ORDER BY hits DESC, d.id ASC LIMIT $3",
             *args
@@ -2338,13 +2516,14 @@ class RAGGraphStore:
         )
 
     async def search_similar_documents(self, query_vec: List[float], top_k: int = 5, space: Optional[str] = None) -> List[Tuple[Vertex, float]]:
-        """Vector similarity search over document vertices, optionally scoped by space."""
+        """Vector similarity search over live (non-tombstoned) document vertices, optionally scoped by space."""
         return await self.client.vector_search(
             "documents",
             realm=self.realm,
             space=space,
             query_vector=query_vec,
             top_k=top_k,
+            where=[("tombstoned_at", "is_null", None)],
             include_embedding=False,
         )
 
@@ -4766,6 +4945,8 @@ class RAGGraphStore:
         matched: List[str] = []
         for v in chunks:
             payload = v.payload if isinstance(v.payload, dict) else {}
+            if payload.get("tombstoned") is True or payload.get("tombstoned_at") is not None:
+                continue
             if (
                 str(v.id) == key
                 or payload.get("doc_key") == key

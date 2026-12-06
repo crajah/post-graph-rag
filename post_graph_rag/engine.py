@@ -554,6 +554,21 @@ class GraphRAG:
         """
         return await self.store.sweep_orphaned_relations(space=space)
 
+    async def tombstone_document(
+        self,
+        doc_key: str,
+        *,
+        space: Optional[str] = None,
+        reason: Optional[str] = None,
+    ) -> Dict[str, int]:
+        """Soft-tombstone a document using strictly SELECT and UPDATE (zero DELETE).
+
+        Marks matching document chunks tombstoned (excluding them from vector
+        search, mention expansion, and provenance), withdraws their chunk IDs
+        from relation provenance, and refreshes entity and concept dormancy.
+        """
+        return await self.store.tombstone_document(doc_key, space=space, reason=reason)
+
     async def close(self):
         """Close database connection."""
         await self.store.close()
@@ -621,7 +636,7 @@ class GraphRAG:
         # Re-indexing replaces rather than appends. Without this a refresh
         # duplicates every chunk and inflates relation weight, so a document seen
         # twice reads as independently corroborated.
-        key = document_key(meta_obj.source, meta_obj.document)
+        key = meta_obj.doc_key or document_key(meta_obj.source, meta_obj.document)
         existing = await self.store.find_document_chunks(key, space=space or meta_obj.space or self.config.space)
         if existing:
             incoming = [content_hash(c) for c in chunks]
@@ -2150,7 +2165,7 @@ class GraphRAG:
                     sv = _ch_val(ent_sig_map.get(str(v.id)))
                     if sig_min is not None and sv < sig_min:
                         continue
-                    base = max(1e-6, 1.0 - float(dist))
+                    base = max(1e-6, 1.0 - float(dist)) if dist is not None else 1e-6
                     scored_entities.append((modulate_score(base, sv, sig_weight), -idx, v, dist))
                 scored_entities.sort(key=lambda item: (item[0], item[1]), reverse=True)
                 similar_entities = [(v, dist) for _, _, v, dist in scored_entities]
@@ -2212,18 +2227,50 @@ class GraphRAG:
                 similar_docs = [(v, d) for v, d in similar_docs
                                 if _created_at_or_before(v, cutoff)]
 
+        include_prov = (
+            p.include_provenance
+            if p.include_provenance is not None
+            else self.config.include_provenance
+        )
+        ent_prov_map: Dict[str, List[str]] = {}
+        rel_prov_map: Dict[str, List[str]] = {}
+        if include_prov:
+            if similar_entities:
+                ent_prov_map = await self.store.get_entity_source_doc_keys(
+                    [str(v.id) for v, _ in similar_entities],
+                    space=target_space,
+                )
+            rel_edge_ids = [
+                str(tr["edge_id"]) for tr in graph_triples if tr.get("edge_id") is not None
+            ]
+            if rel_edge_ids:
+                rel_prov_map = await self.store.get_relation_source_doc_keys(
+                    rel_edge_ids,
+                    space=target_space,
+                )
+
         formatted_entities = []
         for v, _dist in similar_entities:
+            dist_val = float(_dist) if _dist is not None else None
             item: Dict[str, Any] = {
                 "entity_name": v.payload.get("name"),
                 "entity_type": v.payload.get("type"),
                 "description": v.payload.get("description"),
+                "distance": dist_val,
+                "similarity": float(1.0 - dist_val) if dist_val is not None else None,
             }
+            if include_prov:
+                item["source_doc_keys"] = ent_prov_map.get(str(v.id), [])
             if include_sig_ctx:
                 sm = evaluate_signal_map(ent_sig_map.get(str(v.id)), now=sig_now)
                 if sm:
                     item["signals"] = sm
             formatted_entities.append(item)
+
+        if include_prov:
+            for tr in graph_triples:
+                eid = str(tr["edge_id"]) if tr.get("edge_id") is not None else ""
+                tr["source_doc_keys"] = rel_prov_map.get(eid, [])
 
         if include_sig_ctx:
             for tr in graph_triples:
@@ -2239,10 +2286,13 @@ class GraphRAG:
 
         formatted_chunks = []
         for v, _dist in similar_docs:
+            dist_val = float(_dist) if _dist is not None else None
             chunk_item: Dict[str, Any] = {
                 "chunk_id": v.id,
                 "content": v.payload.get("text"),
                 "metadata": DocumentMetadata.from_dict(v.payload).to_dict(),
+                "distance": dist_val,
+                "similarity": float(1.0 - dist_val) if dist_val is not None else None,
             }
             if include_sig_ctx:
                 sm = evaluate_signal_map(doc_sig_map.get(str(v.id)), now=sig_now)
