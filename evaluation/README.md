@@ -918,21 +918,23 @@ in a separate `isolated` space):
 | Auto-salience & decay | 5 focused queries + 14-day half-life curve | Top entity `0.6351` -> `+14d: 0.3584` -> `+28d: 0.1853` -> `+42d: 0.0935` (`max_err=0.000000`) | PASS |
 | Negated-edge inversion | `negated=True` on `trust` vs `salience` | `trust`: `+0.4422` (pos hop-1), `-0.4422` (neg hop-1), `-0.2106` (neg hop-2); `salience`: negated edges strictly blocked (`0.0`) | PASS |
 
-### 2. Multi-year SEC 10-K hub-bleed, concepts, and relation freshness (`evaluation/signals_boeing_eval.py`)
+### 2. Multi-year SEC 10-K hub-bleed, concepts, and relation + document freshness (`evaluation/signals_boeing_eval.py`)
 
 Real Boeing 10-K MD&A filings spanning FY2006, FY2020, and FY2024 (`evaluation/sec_boeing/`):
 
 | Evaluation | Observed result |
 | :--- | :--- |
-| Hub-bleed `RipplePolicy` ablation (FY2024 `+1.0` vs FY2006 `-1.0`) | `hops2_degree_damping`: separation gap **`+0.6527`** (`+0.4078` vs `-0.2449`), **`0` (0.0%) cross-era bleed**; `hops2_damp_plus_embedding`: `+0.3951`, `0` bleed |
+| Hub-bleed `RipplePolicy` ablation (FY2024 `+1.0` vs FY2006 `-1.0`) | `hops2_degree_damping` and `hops2_hub_excluded` (`exclude_entity_ids`): **`0` (0.0%) cross-era bleed** (separation gap `+0.6527` on 16-entity graph, `+0.4621` on 14-entity graph) |
 | Concept-layer signal propagation (`emit_concept_signal`, `risk_alert=+1.0`) | Propagated up `is_a` (`+0.5154`) and across `relates_to` (`+0.4219`), rippled to **3/3** grounded safety entities (mean `+0.4930`), **`0.0`** leakage to legacy concepts/entities |
-| Relation-level freshness (`filing_freshness`, `propagate=False`) | FY2024 precision in top-3 relations lifted **`1.00 -> 1.67` (+67%)**; persisted `SignalSpec` round-trip **PASS** across fresh client connection |
+| Relation + document freshness (`filing_freshness`, `v1.26.0` `emit_source_signal` + chunk `min_signal=-0.2`) | Stale FY2006 chunks dropped **`1.0 -> 0.0` (100% eliminated)**; FY2024 top-10 relations lifted **`1.33 -> 2.00` (+50%)**; synthesis legacy 2006 mentions dropped **`True -> False`** while retaining all 2024 events; persisted `SignalSpec` round-trip **PASS** |
 
 ### 3. Paired LongMemEval `knowledge-update` accuracy (`evaluation/signals_longmemeval_eval.py`)
 
-8 real `knowledge-update` instances from `evaluation/longmemeval/oracle.json`,
+Real `knowledge-update` instances from `evaluation/longmemeval/oracle.json`,
 indexed once chronologically with `CONVERSATIONAL_PROMPT` and graded against
 official gold answers with `JUDGE_PROMPT` on local `qwen3:8b`:
+
+**8-instance run (`v1.25.0`, relation-level signals only):**
 
 | Arm | Correct / Total | Accuracy | Delta vs baseline | Better / Worse / Unchanged |
 | :--- | ---: | ---: | ---: | :--- |
@@ -941,11 +943,23 @@ official gold answers with `JUDGE_PROMPT` on local `qwen3:8b`:
 | `signals_recency` (soft modulation, `weight=0.65`) | 5 / 8 | 62.5% | -12.5 pts | 1 / 2 / 5 |
 | **`signals_recency_filtered`** (`weight=0.65`, `min_signal=-0.2`) | **7 / 8** | **87.5%** | **+12.5 pts** | **1 / 0 / 7** |
 
-Finding: on an 8B reader, **hard filtering (`min_signal`) outperforms soft
-reranking alone** (`87.5%` vs `62.5%`). Leaving contradicted earlier-session
-relations in the prompt with negative signal tags still distracted the 8B reader
-on 2 instances, whereas filtering them out eliminated both regressions and flipped
-`0f05491a` (Starbucks Rewards `120` stars) from FAIL to PASS with zero regressions.
+**4-instance targeted verification (`v1.26.0`, adding document-chunk `emit_source_signal` filtering on the 4 challenging instances `eace081b`, `830ce83f`, `59524333`, `0f05491a`):**
+
+| Arm | Correct / Total | Accuracy | Delta vs baseline | Better / Worse / Unchanged |
+| :--- | ---: | ---: | ---: | :--- |
+| `baseline` (`enable_signals=False`) | 2 / 4 | 50.0% | baseline | - |
+| `signals_neutral` (0 signals) | 2 / 4 | 50.0% | +0.0 pts | 0 / 0 / 4 |
+| `signals_recency` (soft relation modulation) | 2 / 4 | 50.0% | +0.0 pts | 0 / 0 / 4 |
+| `signals_recency_filtered` (`v1.25.0`, relation-only `min_signal=-0.2`) | 2 / 4 | 50.0% | +0.0 pts | 0 / 0 / 4 |
+| **`signals_full_filtered`** (`v1.26.0`, relation + document-chunk `min_signal=-0.2`) | **4 / 4** | **100.0%** | **+50.0 pts** | **2 / 0 / 2** |
+
+Finding: on an 8B reader, **hard filtering (`min_signal`) across both relations
+and document chunks** is decisive. In `v1.25.0`, relation-only filtering left
+stale raw document chunks in `mix` mode, causing `830ce83f` ("Where did Rachel
+move to?" -> `"the suburbs"`) and `0f05491a` (Starbucks Rewards `120` stars) to
+still pick stale session facts (`"Chicago"` / `125`). Adding `v1.26.0`
+document-chunk signal filtering flipped both from FAIL to PASS (**4/4 = 100.0%**,
+**+50.0 pts**, zero regressions).
 
 ### 4. Paired ECT-QA (`WDC`) accuracy (`evaluation/signals_ectqa_eval.py`)
 

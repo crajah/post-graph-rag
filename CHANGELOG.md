@@ -3,6 +3,39 @@
 Releases before 1.13.0 are recorded in the git history and in the GitHub
 releases page; this file starts where the first entry was written.
 
+## 1.26.0
+
+### Added
+
+- **Document-chunk signal reranking, `min_signal` filtering, and context annotations:**
+  `GraphRAG.query_data()` now fetches document-chunk signals, applies strictly
+  neutral rank-decay multiplicative modulation (`1.0x` when neutral), drops chunks
+  below `min_signal`, and attaches compact `[signals: ...]` tags on chunk headers
+  when `include_signals_in_context=True`.
+- **Source-level document signals & `doc_mentions` ripple:**
+  added `emit_source_signal()`, `clear_source_signal()`, and
+  `get_top_documents_by_signal()` on `GraphRAG` and `RAGGraphStore`, plus
+  `DEFAULT_DOCUMENT_RIPPLE_EDGES = ("doc_mentions",)` so `emit_document_signal(..., propagate=True)`
+  ripples cleanly onto mentioned entities.
+- **Hub-exclusion & edge-filtering ripple controls:**
+  extended `build_rag_ripple_policy()` and `make_rag_attenuation_metric()` with
+  opt-in `exclude_entity_ids`, `relation_types`, `exclude_relation_types`, and
+  `min_edge_weight` filters to isolate clusters across high-degree bridge hubs.
+- **MCP document signal support (`post-graph-rag-mcp`):**
+  extended `get_top_by_signal` to accept `target_kind="document"` and updated
+  `emit_signal` to build `kind="document"` ripple policies.
+
+## 1.25.0
+
+### Added
+
+- **Opt-in RAG Signals layer over `post-graph>=1.19.0` (`crajah/post-graph-rag#14`, PR #15):**
+  built-in overridable channels (`trust`, `salience`, `relevance`), custom
+  property channels, bi-temporal/dormant-safe ripple policies, retrieval
+  reranking/filtering, context annotations, auto-reinforcing salience,
+  cold-start inference, and MCP Signals tools (`emit_signal`, `clear_signal`,
+  `get_top_by_signal`, `infer_signals`, `memory://signals`).
+
 ## 1.24.0
 
 ### Added

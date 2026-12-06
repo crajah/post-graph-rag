@@ -158,17 +158,19 @@ async def evaluate_instance(
         )
         sessions.sort(key=lambda s: parse_date(s[0]) or s[0])
 
-        # Index sessions chronologically and record which relation IDs appeared in each session
+        # Index sessions chronologically and record which relation IDs & doc names appeared in each session
         session_rel_ids: List[Set[str]] = []
+        session_doc_names: List[str] = []
         seen_rel_ids: Set[str] = set()
         t_idx = time.perf_counter()
 
         for s_idx, (raw_date, sid, turns) in enumerate(sessions):
             d_str = parse_date(raw_date)
             text = render_compact_session(turns, d_str)
+            doc_name = f"{sid}_{d_str}"
             meta = DocumentMetadata(
                 source=f"longmemeval/{qid}/{sid}",
-                document=f"{sid}_{d_str}",
+                document=doc_name,
                 category=f"session_{s_idx}",
                 space="default",
             )
@@ -177,6 +179,7 @@ async def evaluate_instance(
             cur_ids = {str(e.id) for e in cur_edges}
             new_ids = cur_ids - seen_rel_ids
             session_rel_ids.append(new_ids)
+            session_doc_names.append(doc_name)
             seen_rel_ids = cur_ids
 
         idx_s = time.perf_counter() - t_idx
@@ -271,6 +274,31 @@ async def evaluate_instance(
         ).get("answer", "")
         ok_filt = await grade_local(judge_llm, question, gold, ans_filt)
 
+        # Arm 5 (v1.26.0): Also emit document-level session_recency signals across session chunks
+        # via emit_source_signal so raw chunks from superseded sessions are ranked/filtered too.
+        for s_idx, doc_name in enumerate(session_doc_names):
+            delta = 1.0 if n_sess == 1 else -0.8 + (1.8 * s_idx / (n_sess - 1))
+            await rag.emit_source_signal(
+                doc_name, "session_recency", delta, spec=recency_spec, propagate=False, space="default"
+            )
+        ans_full = (
+            await rag.query(
+                question,
+                QueryParam(
+                    mode="mix",
+                    top_k=8,
+                    space="default",
+                    hl_keywords=hl,
+                    ll_keywords=ll,
+                    signal_channel="session_recency",
+                    signal_weight=0.65,
+                    min_signal=-0.2,
+                    include_signals_in_context=True,
+                ),
+            )
+        ).get("answer", "")
+        ok_full = await grade_local(judge_llm, question, gold, ans_full)
+
         row = {
             "question_id": qid,
             "question": question,
@@ -284,12 +312,14 @@ async def evaluate_instance(
                 "signals_neutral": {"correct": ok_neut, "answer": ans_neut[:300]},
                 "signals_recency": {"correct": ok_mod, "answer": ans_mod[:300]},
                 "signals_recency_filtered": {"correct": ok_filt, "answer": ans_filt[:300]},
+                "signals_full_filtered": {"correct": ok_full, "answer": ans_full[:300]},
             },
         }
         print(
             f"[{idx+1}] {qid} (E={len(ents)}, R={len(rels)}, {idx_s:.0f}s) | "
             f"base={'OK' if ok_base else 'XX'} | neut={'OK' if ok_neut else 'XX'} | "
-            f"rec={'OK' if ok_mod else 'XX'} | filt={'OK' if ok_filt else 'XX'} | gold={str(gold)[:35]!r}"
+            f"rec={'OK' if ok_mod else 'XX'} | filt={'OK' if ok_filt else 'XX'} | "
+            f"full={'OK' if ok_full else 'XX'} | gold={str(gold)[:35]!r}"
         )
         await rag.store.client.drop_realm(realm, cascade=True)
         return row
@@ -321,7 +351,13 @@ async def main() -> None:
     for idx, inst in enumerate(instances):
         rows.append(await evaluate_instance(idx, inst, judge_llm, run_id, usage_totals))
 
-    arms = ["baseline", "signals_neutral", "signals_recency", "signals_recency_filtered"]
+    arms = [
+        "baseline",
+        "signals_neutral",
+        "signals_recency",
+        "signals_recency_filtered",
+        "signals_full_filtered",
+    ]
     summary: Dict[str, Any] = {}
     base_scores = [r["arms"]["baseline"]["correct"] for r in rows]
     base_acc = sum(base_scores) / len(rows) if rows else 0.0
@@ -380,8 +416,8 @@ async def main() -> None:
         "",
         "## Per-Instance Breakdown",
         "",
-        "| ID | Question | Gold | Base | Neutral | Recency | Filtered |",
-        "| --- | --- | --- | :---: | :---: | :---: | :---: |",
+        "| ID | Question | Gold | Base | Neutral | Recency | Rel-Filt | Full-Filt |",
+        "| --- | --- | --- | :---: | :---: | :---: | :---: | :---: |",
     ])
     for r in rows:
         a = r["arms"]
@@ -390,7 +426,8 @@ async def main() -> None:
             f"| {'PASS' if a['baseline']['correct'] else 'FAIL'} "
             f"| {'PASS' if a['signals_neutral']['correct'] else 'FAIL'} "
             f"| {'PASS' if a['signals_recency']['correct'] else 'FAIL'} "
-            f"| {'PASS' if a['signals_recency_filtered']['correct'] else 'FAIL'} |"
+            f"| {'PASS' if a['signals_recency_filtered']['correct'] else 'FAIL'} "
+            f"| {'PASS' if a['signals_full_filtered']['correct'] else 'FAIL'} |"
         )
 
     md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")

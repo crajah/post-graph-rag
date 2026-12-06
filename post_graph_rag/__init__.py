@@ -73,6 +73,7 @@ from post_graph_rag.reporting import CommunityReport, CommunityReporter, Finding
 from post_graph_rag.retention import RetentionReport
 from post_graph_rag.signals import (
     DEFAULT_CONCEPT_RIPPLE_EDGES,
+    DEFAULT_DOCUMENT_RIPPLE_EDGES,
     DEFAULT_ENTITY_RIPPLE_EDGES,
     DEFAULT_RELATION_BRIDGE_EDGES,
     RELEVANCE_HALF_LIFE_SECONDS,
@@ -93,7 +94,7 @@ from post_graph_rag.signals import (
     modulate_score,
 )
 
-__version__ = "1.25.0"
+__version__ = "1.26.0"
 __all__ = [
     "CorpusDelta",
     "RetentionReport",
@@ -170,6 +171,7 @@ __all__ = [
     "GraphRAG",
     "DEFAULT_ENTITY_RIPPLE_EDGES",
     "DEFAULT_CONCEPT_RIPPLE_EDGES",
+    "DEFAULT_DOCUMENT_RIPPLE_EDGES",
     "DEFAULT_RELATION_BRIDGE_EDGES",
     "SIGNAL_VERTEX_TABLES",
     "SIGNAL_EDGE_TABLES",

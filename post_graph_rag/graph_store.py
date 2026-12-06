@@ -4639,7 +4639,19 @@ class RAGGraphStore:
         space: Optional[str] = None,
         now: Optional[datetime] = None,
     ) -> RippleReceipt:
-        """Emit an additive signal on a document chunk (defaults to ``propagate=False``)."""
+        """Emit an additive signal on a document chunk (defaults to ``propagate=False``).
+
+        When ``propagate=True`` and ``policy`` is omitted, ripples outward across
+        ``doc_mentions`` onto mentioned entities within the configured signal scope.
+        """
+        eff_policy = policy
+        if propagate and eff_policy is None:
+            eff_policy = build_rag_ripple_policy(
+                kind="document",
+                scope=self._validated_signal_scope(),
+                max_hops=1,
+                now=now,
+            )
         return await self.client.emit_vertex_signal(
             "documents",
             self.realm,
@@ -4647,7 +4659,7 @@ class RAGGraphStore:
             signal_name,
             delta,
             spec=spec,
-            policy=policy,
+            policy=eff_policy,
             half_life_seconds=half_life_seconds,
             squash=squash,
             propagate=propagate,
@@ -4671,6 +4683,14 @@ class RAGGraphStore:
         now: Optional[datetime] = None,
     ) -> RippleReceipt:
         """Set a document chunk's direct signal."""
+        eff_policy = policy
+        if propagate and eff_policy is None:
+            eff_policy = build_rag_ripple_policy(
+                kind="document",
+                scope=self._validated_signal_scope(),
+                max_hops=1,
+                now=now,
+            )
         return await self.client.set_vertex_signal(
             "documents",
             self.realm,
@@ -4679,7 +4699,7 @@ class RAGGraphStore:
             target,
             target_is_latent=target_is_latent,
             spec=spec,
-            policy=policy,
+            policy=eff_policy,
             half_life_seconds=half_life_seconds,
             squash=squash,
             propagate=propagate,
@@ -4701,19 +4721,125 @@ class RAGGraphStore:
         now: Optional[datetime] = None,
     ) -> RippleReceipt:
         """Retract a document chunk's direct signal."""
+        eff_policy = policy
+        if propagate and eff_policy is None:
+            eff_policy = build_rag_ripple_policy(
+                kind="document",
+                scope=self._validated_signal_scope(),
+                max_hops=1,
+                now=now,
+            )
         return await self.client.clear_vertex_signal(
             "documents",
             self.realm,
             str(document_id),
             signal_name,
             spec=spec,
-            policy=policy,
+            policy=eff_policy,
             half_life_seconds=half_life_seconds,
             squash=squash,
             propagate=propagate,
             space=space,
             now=now,
         )
+
+    async def _resolve_document_chunk_ids(
+        self,
+        doc_key_or_source: str,
+        *,
+        space: Optional[str] = None,
+    ) -> List[str]:
+        """Resolve all chunk vertex IDs belonging to a document by ``doc_key``, ``source``, or ``document``."""
+        key = str(doc_key_or_source).strip()
+        if not key:
+            return []
+        eff_space = space if space is not None else (
+            None if self._validated_signal_scope() == "realm" else self.space
+        )
+        chunks = await self.client.get_vertices(
+            "documents",
+            self.realm,
+            space=eff_space,
+            include_embedding=False,
+            include_signals=False,
+        )
+        matched: List[str] = []
+        for v in chunks:
+            payload = v.payload if isinstance(v.payload, dict) else {}
+            if (
+                str(v.id) == key
+                or payload.get("doc_key") == key
+                or payload.get("source") == key
+                or payload.get("document") == key
+            ):
+                matched.append(str(v.id))
+        return matched
+
+    async def emit_source_signal(
+        self,
+        doc_key_or_source: str,
+        signal_name: str,
+        delta: float,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = False,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> List[RippleReceipt]:
+        """Emit an additive signal across every chunk matching ``doc_key``, ``source``, or ``document``."""
+        chunk_ids = await self._resolve_document_chunk_ids(doc_key_or_source, space=space)
+        receipts: List[RippleReceipt] = []
+        for cid in chunk_ids:
+            receipts.append(
+                await self.emit_document_signal(
+                    cid,
+                    signal_name,
+                    delta,
+                    spec=spec,
+                    policy=policy,
+                    half_life_seconds=half_life_seconds,
+                    squash=squash,
+                    propagate=propagate,
+                    space=space,
+                    now=now,
+                )
+            )
+        return receipts
+
+    async def clear_source_signal(
+        self,
+        doc_key_or_source: str,
+        signal_name: str,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = False,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> List[RippleReceipt]:
+        """Retract a direct signal across every chunk matching ``doc_key``, ``source``, or ``document``."""
+        chunk_ids = await self._resolve_document_chunk_ids(doc_key_or_source, space=space)
+        receipts: List[RippleReceipt] = []
+        for cid in chunk_ids:
+            receipts.append(
+                await self.clear_document_signal(
+                    cid,
+                    signal_name,
+                    spec=spec,
+                    policy=policy,
+                    half_life_seconds=half_life_seconds,
+                    squash=squash,
+                    propagate=propagate,
+                    space=space,
+                    now=now,
+                )
+            )
+        return receipts
 
     async def emit_relation_signal(
         self,
@@ -4897,6 +5023,33 @@ class RAGGraphStore:
         eff_space = self.resolve_concept_space(space) if self._validated_signal_scope() == "space" else None
         return await self.client.get_top_vertices_by_signal(
             "concepts",
+            self.realm,
+            signal_name,
+            limit=limit,
+            min_value=min_value,
+            max_value=max_value,
+            descending=descending,
+            space=eff_space,
+            now=now,
+        )
+
+    async def get_top_documents_by_signal(
+        self,
+        signal_name: str,
+        *,
+        limit: int = 10,
+        min_value: Optional[float] = None,
+        max_value: Optional[float] = None,
+        descending: bool = True,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> List[Tuple[Vertex, float]]:
+        """Rank document chunks by their continuous-time decayed signal value."""
+        eff_space = space if space is not None else (
+            None if self._validated_signal_scope() == "realm" else self.space
+        )
+        return await self.client.get_top_vertices_by_signal(
+            "documents",
             self.realm,
             signal_name,
             limit=limit,

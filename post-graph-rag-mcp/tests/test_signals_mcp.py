@@ -100,3 +100,33 @@ async def test_mcp_signals_tools_and_resource(
         },
     )
     assert cleared["origin_reading"]["direct_z"] == pytest.approx(0.0, abs=1e-6)
+
+    # 6. Document-level signal emit + get_top_by_signal(target_kind="document").
+    rag = await mcp_harness.manager.get_rag()
+    docs = await rag.store.client.get_vertices("documents", rag.store.realm, space=mcp_harness.config.default_space)
+    assert docs
+    doc_id = str(docs[0].id)
+    doc_receipt = await mcp_harness.call(
+        "emit_signal",
+        {
+            "target_kind": "document",
+            "target_id": doc_id,
+            "signal_name": "freshness",
+            "delta": 0.9,
+            "propagate": True,
+        },
+    )
+    assert doc_receipt["origin_kind"] == "vertex"
+    assert doc_receipt["origin_reading"]["value"] > 0.6
+
+    top_docs = await mcp_harness.call(
+        "get_top_by_signal",
+        {
+            "target_kind": "document",
+            "signal_name": "freshness",
+            "limit": 5,
+        },
+    )
+    assert top_docs["target_kind"] == "document"
+    assert len(top_docs["items"]) >= 1
+    assert str(top_docs["items"][0]["id"]) == doc_id

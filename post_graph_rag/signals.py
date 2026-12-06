@@ -33,6 +33,7 @@ SIGNAL_EDGE_TABLES: Tuple[str, ...] = (
     "entity_concepts",
     "concept_associations",
     "concept_hierarchy",
+    "doc_mentions",
 )
 
 DEFAULT_ENTITY_RIPPLE_EDGES: Tuple[str, ...] = ("relations", "entity_concepts")
@@ -41,6 +42,7 @@ DEFAULT_CONCEPT_RIPPLE_EDGES: Tuple[str, ...] = (
     "concept_associations",
     "entity_concepts",
 )
+DEFAULT_DOCUMENT_RIPPLE_EDGES: Tuple[str, ...] = ("doc_mentions",)
 DEFAULT_RELATION_BRIDGE_EDGES: Tuple[str, ...] = ("relations",)
 
 #: Default half-lives (in seconds) for built-in RAG memory channels.
@@ -92,6 +94,10 @@ def make_rag_attenuation_metric(
     use_embedding_similarity: bool = False,
     allow_sign_inversion: bool = True,
     edge_signal: Optional[str] = None,
+    relation_types: Optional[Sequence[str]] = None,
+    exclude_relation_types: Optional[Sequence[str]] = None,
+    min_edge_weight: float = 0.0,
+    exclude_entity_ids: Optional[Sequence[str]] = None,
     now: Optional[datetime] = None,
 ) -> Callable[[Any, Any, Any, int], float]:
     """Create a RAG-aware ``metric_fn(src, edge, dst, hop) -> float`` for ``RipplePolicy``.
@@ -99,11 +105,46 @@ def make_rag_attenuation_metric(
     Skips expired, superseded, and dormant relations, applies normalized edge
     weight (or a named ``edge_signal``), respects negated relations, and
     optionally scales by vertex embedding cosine similarity.
+
+    Optional isolation filters:
+    - ``relation_types``: allowlist of edge relation types (case-insensitive).
+    - ``exclude_relation_types``: denylist of edge relation types (case-insensitive).
+    - ``min_edge_weight``: skip edges whose normalized affinity is below this floor.
+    - ``exclude_entity_ids``: block traversal through shared bridge hub vertex IDs.
     """
+    allowed_rels = (
+        frozenset(str(r).strip().lower() for r in relation_types if str(r).strip())
+        if relation_types is not None
+        else None
+    )
+    blocked_rels = (
+        frozenset(str(r).strip().lower() for r in exclude_relation_types if str(r).strip())
+        if exclude_relation_types is not None
+        else frozenset()
+    )
+    blocked_nodes = (
+        frozenset(str(nid) for nid in exclude_entity_ids if str(nid))
+        if exclude_entity_ids is not None
+        else frozenset()
+    )
+    min_w = max(0.0, float(min_edge_weight))
 
     def _metric(src: Any, edge: Any, dst: Any, hop: int) -> float:
         if not is_edge_active_for_ripple(edge):
             return 0.0
+        if blocked_nodes:
+            src_id = str(getattr(src, "id", ""))
+            dst_id = str(getattr(dst, "id", ""))
+            # Never propagate *out of* a blocked bridge hub on hop > 1, nor *into* one
+            if dst_id in blocked_nodes or (hop > 1 and src_id in blocked_nodes):
+                return 0.0
+
+        rel_type = str(getattr(edge, "relation_type", "") or "").strip().lower()
+        if allowed_rels is not None and rel_type not in allowed_rels:
+            return 0.0
+        if blocked_rels and rel_type in blocked_rels:
+            return 0.0
+
         payload = getattr(edge, "payload", None)
         payload_dict = payload if isinstance(payload, dict) else {}
         if getattr(dst, "payload", None) and isinstance(dst.payload, dict):
@@ -113,9 +154,14 @@ def make_rag_attenuation_metric(
         factor = float(hop_decay)
         if edge_signal is not None:
             w = edge.signal_value(edge_signal, now=now)
+            if abs(w) < min_w:
+                return 0.0
             factor *= w
         else:
-            factor *= normalize_rag_edge_weight(payload_dict)
+            norm_w = normalize_rag_edge_weight(payload_dict)
+            if norm_w < min_w:
+                return 0.0
+            factor *= norm_w
 
         if payload_dict.get("negated"):
             if allow_sign_inversion:
@@ -155,6 +201,10 @@ def build_rag_ripple_policy(
     path_aggregation: str = "max",
     direction: str = "both",
     materialize_edges: bool = False,
+    relation_types: Optional[Sequence[str]] = None,
+    exclude_relation_types: Optional[Sequence[str]] = None,
+    min_edge_weight: float = 0.0,
+    exclude_entity_ids: Optional[Sequence[str]] = None,
     now: Optional[datetime] = None,
 ) -> RipplePolicy:
     """Construct a RAG-aware ``RipplePolicy`` with bi-temporal/dormant filtering."""
@@ -162,6 +212,8 @@ def build_rag_ripple_policy(
         eff_edges: Tuple[str, ...] = tuple(edge_tables)
     elif kind == "concept":
         eff_edges = DEFAULT_CONCEPT_RIPPLE_EDGES
+    elif kind == "document":
+        eff_edges = DEFAULT_DOCUMENT_RIPPLE_EDGES
     else:
         eff_edges = DEFAULT_ENTITY_RIPPLE_EDGES
 
@@ -191,6 +243,10 @@ def build_rag_ripple_policy(
             use_embedding_similarity=use_embedding_similarity,
             allow_sign_inversion=allow_sign_inversion,
             edge_signal=edge_signal,
+            relation_types=relation_types,
+            exclude_relation_types=exclude_relation_types,
+            min_edge_weight=min_edge_weight,
+            exclude_entity_ids=exclude_entity_ids,
             now=now,
         ),
     )
@@ -289,6 +345,7 @@ def format_signal_tag(summary: Optional[Dict[str, float]]) -> str:
 
 __all__ = [
     "DEFAULT_CONCEPT_RIPPLE_EDGES",
+    "DEFAULT_DOCUMENT_RIPPLE_EDGES",
     "DEFAULT_ENTITY_RIPPLE_EDGES",
     "DEFAULT_RELATION_BRIDGE_EDGES",
     "RELEVANCE_HALF_LIFE_SECONDS",

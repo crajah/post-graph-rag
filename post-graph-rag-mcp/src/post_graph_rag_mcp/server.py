@@ -1205,7 +1205,11 @@ def create_mcp_server(
         target_space = space or cfg.default_space
         eff_policy = (
             build_rag_ripple_policy(
-                kind="concept" if target_kind == "concept" else "entity",
+                kind=(
+                    "concept"
+                    if target_kind == "concept"
+                    else ("document" if target_kind == "document" else "entity")
+                ),
                 scope=scope,
             )
             if scope is not None
@@ -1298,19 +1302,19 @@ def create_mcp_server(
     @mcp.tool(
         name="get_top_by_signal",
         description=(
-            "Rank entities, concepts, or relations in PostgreSQL by their exact "
+            "Rank entities, concepts, relations, or document chunks in PostgreSQL by their exact "
             "continuous-time decayed signal value."
         ),
     )
     async def get_top_by_signal(
-        target_kind: Literal["entity", "concept", "relation"],
+        target_kind: Literal["entity", "concept", "relation", "document"],
         signal_name: str,
         limit: int = 10,
         min_value: float | None = None,
         descending: bool = True,
         space: str | None = None,
     ) -> dict[str, Any]:
-        """Return the highest (or lowest) scoring entities, concepts, or relations for *signal_name*."""
+        """Return the highest (or lowest) scoring entities, concepts, relations, or documents."""
         rag = await mgr.get_rag()
         target_space = space or cfg.default_space
         if target_kind == "entity":
@@ -1364,6 +1368,24 @@ def create_mcp_server(
                     "score": round(score, 6),
                 }
                 for e, score in rows
+            ]
+        elif target_kind == "document":
+            rows = await rag.get_top_documents_by_signal(
+                signal_name,
+                limit=limit,
+                min_value=min_value,
+                descending=descending,
+                space=target_space,
+            )
+            items = [
+                {
+                    "id": v.id,
+                    "document": (v.payload or {}).get("document"),
+                    "source": (v.payload or {}).get("source"),
+                    "doc_key": (v.payload or {}).get("doc_key"),
+                    "score": round(score, 6),
+                }
+                for v, score in rows
             ]
         else:
             raise ValueError(f"Unsupported target_kind: {target_kind!r}")

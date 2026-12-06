@@ -234,10 +234,18 @@ async def run_boeing_eval(
         seed_24 = fy24_ranked[0][1] if fy24_ranked else entities[0]
         seed_06 = fy06_ranked[0][1] if fy06_ranked else entities[-1]
 
+        # Identify top multi-era bridge hub (e.g. "Boeing") for hub-exclusion ablation
+        bridge_hub_ids = [
+            str(v.id)
+            for v in sorted(entities, key=lambda x: degree_map[str(x.id)], reverse=True)
+            if str(v.id) in shared_hub_ids
+        ][:1]
+
         policy_variants = [
             ("hops2_no_damping", dict(max_hops=2, hop_decay=0.5, degree_damping=False, use_embedding_similarity=False)),
             ("hops2_degree_damping", dict(max_hops=2, hop_decay=0.5, degree_damping=True, use_embedding_similarity=False)),
             ("hops2_damp_plus_embedding", dict(max_hops=2, hop_decay=0.5, degree_damping=True, use_embedding_similarity=True)),
+            ("hops2_hub_excluded", dict(max_hops=2, hop_decay=0.5, degree_damping=True, exclude_entity_ids=bridge_hub_ids)),
             ("hops1_degree_damping", dict(max_hops=1, hop_decay=0.5, degree_damping=True, use_embedding_similarity=False)),
         ]
 
@@ -451,6 +459,15 @@ async def run_boeing_eval(
         for eid in fy06_edge_ids:
             await rag.emit_relation_signal(eid, "filing_freshness", -1.0, spec=fresh_spec, propagate=False)
 
+        # Also emit document-level source signals on FY2024 (+1.0) and FY2006 (-1.0)
+        # so raw document chunks in mix mode are signal-ranked and min_signal-filtered too!
+        await rag.emit_source_signal(
+            "05_Boeing_10K_FY2024.txt", "filing_freshness", 1.0, spec=fresh_spec, propagate=False, space="boeing"
+        )
+        await rag.emit_source_signal(
+            "01_Boeing_10K_FY2006.txt", "filing_freshness", -1.0, spec=fresh_spec, propagate=False, space="boeing"
+        )
+
         top_rels_pos = await rag.get_top_relations_by_signal(
             "filing_freshness", limit=5, descending=True, space="boeing"
         )
@@ -497,16 +514,25 @@ async def run_boeing_eval(
 
             def _rel_stats(resp: Dict[str, Any]) -> Dict[str, Any]:
                 rels = resp["data"]["relationships"][:10]
+                chunks = resp["data"].get("chunks", [])
                 eids = [str(r.get("edge_id")) for r in rels]
                 fy24_hits = sum(1 for eid in eids if eid in fy24_edge_ids)
                 fy06_hits = sum(1 for eid in eids if eid in fy06_edge_ids)
                 fy24_top3 = sum(1 for eid in eids[:3] if eid in fy24_edge_ids)
+                fy06_chunks = sum(
+                    1 for c in chunks if "FY2006" in str((c.get("metadata") or {}).get("document", ""))
+                )
+                fy24_chunks = sum(
+                    1 for c in chunks if "FY2024" in str((c.get("metadata") or {}).get("document", ""))
+                )
                 sig_tags = sum(1 for r in rels if r.get("signals"))
                 return {
                     "top10_count": len(rels),
                     "fy24_in_top10": fy24_hits,
                     "fy06_in_top10": fy06_hits,
                     "fy24_in_top3": fy24_top3,
+                    "fy24_chunks": fy24_chunks,
+                    "fy06_chunks": fy06_chunks,
                     "rels_with_signal_tags": sig_tags,
                 }
 
@@ -531,6 +557,10 @@ async def run_boeing_eval(
             "baseline_avg_fy06_top10": round(statistics.mean(r["baseline"]["fy06_in_top10"] for r in expC_rows), 2),
             "modulated_avg_fy06_top10": round(statistics.mean(r["modulated"]["fy06_in_top10"] for r in expC_rows), 2),
             "filtered_avg_fy06_top10": round(statistics.mean(r["filtered"]["fy06_in_top10"] for r in expC_rows), 2),
+            "baseline_avg_fy06_chunks": round(statistics.mean(r["baseline"]["fy06_chunks"] for r in expC_rows), 2),
+            "filtered_avg_fy06_chunks": round(statistics.mean(r["filtered"]["fy06_chunks"] for r in expC_rows), 2),
+            "baseline_avg_fy24_chunks": round(statistics.mean(r["baseline"]["fy24_chunks"] for r in expC_rows), 2),
+            "filtered_avg_fy24_chunks": round(statistics.mean(r["filtered"]["fy24_chunks"] for r in expC_rows), 2),
             "details": expC_rows,
         }
         results["experiments"]["expC_relation_signal_freshness"] = expC_summary
@@ -538,7 +568,7 @@ async def run_boeing_eval(
             f"Exp C: FY24 top3 {expC_summary['baseline_avg_fy24_top3']} -> {expC_summary['modulated_avg_fy24_top3']} "
             f"(filtered {expC_summary['filtered_avg_fy24_top3']}), "
             f"FY24 top10 {expC_summary['baseline_avg_fy24_top10']} -> {expC_summary['filtered_avg_fy24_top10']}, "
-            f"stale FY06 top10 {expC_summary['baseline_avg_fy06_top10']} -> {expC_summary['filtered_avg_fy06_top10']}"
+            f"stale FY06 chunks {expC_summary['baseline_avg_fy06_chunks']} -> {expC_summary['filtered_avg_fy06_chunks']}"
         )
 
         # ------------------------------------------------------------------
@@ -651,11 +681,11 @@ def render_boeing_report(res: Dict[str, Any]) -> str:
         "## Experiment C: Direct Relation-Level Signal Modulation & Freshness Filtering",
         f"* Tagged {ec['fy24_relations_tagged']} FY2024 relations (`+1.0`, `tanh={ec['top_positive_rel_value']:+.4f}`) and {ec['fy06_relations_tagged']} FY2006 relations (`-1.0`, `tanh={ec['top_negative_rel_value']:+.4f}`) on `filing_freshness` (`propagate=False`).",
         "",
-        "| Mode | FY2024 in Top-3 Rels | FY2024 in Top-10 Rels | Stale FY2006 in Top-10 Rels |",
+        "| Mode | FY2024 in Top-3 Rels | FY2024 in Top-10 Rels | Stale FY2006 Chunks |",
         "| --- | ---: | ---: | ---: |",
-        f"| Baseline (no signals) | {ec['baseline_avg_fy24_top3']} | {ec['baseline_avg_fy24_top10']} | {ec['baseline_avg_fy06_top10']} |",
-        f"| Signal Modulated (`weight=0.8`) | {ec['modulated_avg_fy24_top3']} | {ec['modulated_avg_fy24_top10']} | {ec['modulated_avg_fy06_top10']} |",
-        f"| Signal Filtered (`min_signal=-0.2`) | **{ec['filtered_avg_fy24_top3']}** | **{ec['filtered_avg_fy24_top10']}** | **{ec['filtered_avg_fy06_top10']}** |",
+        f"| Baseline (no signals) | {ec['baseline_avg_fy24_top3']} | {ec['baseline_avg_fy24_top10']} | {ec['baseline_avg_fy06_chunks']} |",
+        f"| Signal Modulated (`weight=0.8`) | {ec['modulated_avg_fy24_top3']} | {ec['modulated_avg_fy24_top10']} | - |",
+        f"| Signal Filtered (`min_signal=-0.2`) | **{ec['filtered_avg_fy24_top3']}** | **{ec['filtered_avg_fy24_top10']}** | **{ec['filtered_avg_fy06_chunks']}** |",
         "",
         "## Experiment D: Persisted SignalSpec Round-Trip & Synthesis Shift",
         f"* `save_signal_spec` -> fresh client `get_signal_spec` round-trip: **{'PASS' if ed['spec_roundtrip_passed'] else 'FAIL'}** ({ed['persisted_specs_count']} persisted specs).",

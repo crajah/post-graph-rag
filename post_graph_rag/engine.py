@@ -2108,6 +2108,7 @@ class GraphRAG:
         ent_sig_map: Dict[str, Dict[str, Any]] = {}
         rel_sig_map: Dict[str, Dict[str, Any]] = {}
         con_sig_map: Dict[str, Dict[str, Any]] = {}
+        doc_sig_map: Dict[str, Dict[str, Any]] = {}
         sig_now = datetime.now(timezone.utc)
 
         if signal_rerank_active or include_sig_ctx:
@@ -2121,9 +2122,11 @@ class GraphRAG:
             con_ids = [
                 str(c["concept_id"]) for c in concepts_data if c.get("concept_id") is not None
             ]
+            doc_ids = [str(v.id) for v, _ in similar_docs]
             ent_sig_map = await self.store.get_signals_by_ids("entities", ent_ids)
             rel_sig_map = await self.store.get_signals_by_ids("relations", rel_ids, is_edge=True)
             con_sig_map = await self.store.get_signals_by_ids("concepts", con_ids)
+            doc_sig_map = await self.store.get_signals_by_ids("documents", doc_ids)
 
         if signal_rerank_active:
             sig_channel = p.signal_channel or self.config.retrieval_signal_channel
@@ -2187,6 +2190,17 @@ class GraphRAG:
                 scored_concepts.sort(key=lambda item: (item[0], item[1]), reverse=True)
                 concepts_data = [c for _, _, c in scored_concepts]
 
+            if similar_docs:
+                scored_docs = []
+                for idx, (v, dist) in enumerate(similar_docs):
+                    sv = _ch_val(doc_sig_map.get(str(v.id)))
+                    if sig_min is not None and sv < sig_min:
+                        continue
+                    base = 1.0 / (1.0 + idx)
+                    scored_docs.append((modulate_score(base, sv, sig_weight), -idx, v, dist))
+                scored_docs.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                similar_docs = [(v, dist) for _, _, v, dist in scored_docs]
+
         if p.as_believed_at:
             # Belief time governs the document channel too. Filtering only the
             # relations left post-watermark text in the answer, so "what did we
@@ -2223,11 +2237,18 @@ class GraphRAG:
                 if sm:
                     c["signals"] = sm
 
-        formatted_chunks = [{
-            "chunk_id": v.id,
-            "content": v.payload.get("text"),
-            "metadata": DocumentMetadata.from_dict(v.payload).to_dict()
-        } for v, _dist in similar_docs]
+        formatted_chunks = []
+        for v, _dist in similar_docs:
+            chunk_item: Dict[str, Any] = {
+                "chunk_id": v.id,
+                "content": v.payload.get("text"),
+                "metadata": DocumentMetadata.from_dict(v.payload).to_dict(),
+            }
+            if include_sig_ctx:
+                sm = evaluate_signal_map(doc_sig_map.get(str(v.id)), now=sig_now)
+                if sm:
+                    chunk_item["signals"] = sm
+            formatted_chunks.append(chunk_item)
 
         references = [{
             "reference_id": f"[{idx + 1}]",
@@ -2984,7 +3005,8 @@ class GraphRAG:
 
         data = data_res["data"]
         doc_passages = [
-            f"Chunk [{idx + 1}] ({chunk['metadata'].get('document', 'Doc')}): {chunk['content']}"
+            f"Chunk [{idx + 1}] ({chunk['metadata'].get('document', 'Doc')})"
+            f"{format_signal_tag(chunk.get('signals'))}: {chunk['content']}"
             for idx, chunk in enumerate(data["chunks"])
         ]
         entity_passages = [
@@ -3429,6 +3451,60 @@ Reference Document List:
             now=now,
         )
 
+    async def emit_source_signal(
+        self,
+        doc_key_or_source: str,
+        signal_name: str,
+        delta: float,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = False,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> List[RippleReceipt]:
+        """Emit an additive signal on every chunk belonging to ``doc_key_or_source``."""
+        return await self.store.emit_source_signal(
+            doc_key_or_source,
+            signal_name,
+            delta,
+            spec=spec,
+            policy=policy,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            space=space,
+            now=now,
+        )
+
+    async def clear_source_signal(
+        self,
+        doc_key_or_source: str,
+        signal_name: str,
+        *,
+        spec: Optional[SignalSpec] = None,
+        policy: Optional[RipplePolicy] = None,
+        half_life_seconds: Optional[float] = None,
+        squash: Optional[str] = None,
+        propagate: bool = False,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> List[RippleReceipt]:
+        """Retract a direct signal across every chunk belonging to ``doc_key_or_source``."""
+        return await self.store.clear_source_signal(
+            doc_key_or_source,
+            signal_name,
+            spec=spec,
+            policy=policy,
+            half_life_seconds=half_life_seconds,
+            squash=squash,
+            propagate=propagate,
+            space=space,
+            now=now,
+        )
+
     async def emit_relation_signal(
         self,
         edge_id: Union[str, int],
@@ -3578,6 +3654,28 @@ Reference Document List:
     ) -> List[Tuple[Vertex, float]]:
         """Rank concepts by continuous-time decayed signal value."""
         return await self.store.get_top_concepts_by_signal(
+            signal_name,
+            limit=limit,
+            min_value=min_value,
+            max_value=max_value,
+            descending=descending,
+            space=space,
+            now=now,
+        )
+
+    async def get_top_documents_by_signal(
+        self,
+        signal_name: str,
+        *,
+        limit: int = 10,
+        min_value: Optional[float] = None,
+        max_value: Optional[float] = None,
+        descending: bool = True,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> List[Tuple[Vertex, float]]:
+        """Rank document chunks by continuous-time decayed signal value."""
+        return await self.store.get_top_documents_by_signal(
             signal_name,
             limit=limit,
             min_value=min_value,

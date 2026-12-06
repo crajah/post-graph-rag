@@ -17,6 +17,7 @@ from post_graph_rag import (
     RipplePolicy,
     SignalSpec,
     build_default_rag_signal_specs,
+    build_rag_ripple_policy,
     evaluate_signal_map,
     format_signal_tag,
     modulate_score,
@@ -348,5 +349,181 @@ async def test_space_isolation_and_relation_inference():
         recs = await rag.infer_relations_for_entity(u2.id, "like", space="sp_a")
         assert len(recs) >= 1
         assert recs[0].to_id == m1.id
+    finally:
+        await _drop_schema(rag, realm)
+
+
+@pytest.mark.asyncio
+async def test_document_chunk_signal_reranking_filtering_and_source_helpers():
+    realm = f"rag_sig_doc_{uuid.uuid4().hex[:8]}"
+    rag = await _make_rag(realm=realm, enable_signals=True, use_signals_in_retrieval=False)
+    try:
+        # Insert 3 chunks across 2 sources (2 chunks share source "filing_old.txt", 1 is "filing_new.txt").
+        emb = fake_embed("boeing aircraft safety")
+        c_old_1 = await rag.store.add_document(
+            "Old 2006 filing chunk 1 about Boeing commercial aircraft.",
+            emb,
+            metadata={
+                "source": "sec/filing_old.txt",
+                "document": "filing_old.txt",
+                "doc_key": "sec/filing_old.txt::filing_old.txt",
+            },
+        )
+        c_old_2 = await rag.store.add_document(
+            "Old 2006 filing chunk 2 about Boeing backlog.",
+            emb,
+            metadata={
+                "source": "sec/filing_old.txt",
+                "document": "filing_old.txt",
+                "doc_key": "sec/filing_old.txt::filing_old.txt",
+            },
+        )
+        c_new = await rag.store.add_document(
+            "New 2024 filing chunk about Boeing 737-9 safety and FAA oversight.",
+            emb,
+            metadata={
+                "source": "sec/filing_new.txt",
+                "document": "filing_new.txt",
+                "doc_key": "sec/filing_new.txt::filing_new.txt",
+            },
+        )
+
+        # Link c_old_1 -> entity via doc_mentions to test document-to-entity propagation.
+        ent_old = await rag.store.upsert_entity(
+            "Legacy Program", "Project", "2006 legacy program", emb
+        )
+        await rag.store.add_doc_mention(c_old_1, ent_old)
+
+        # 1. Zero-signal neutrality on document chunks.
+        base_res = await rag.query_data(
+            "boeing aircraft safety",
+            QueryParam(mode="naive", top_k=5),
+        )
+        neut_res = await rag.query_data(
+            "boeing aircraft safety",
+            QueryParam(mode="naive", top_k=5, signal_channel="freshness", signal_weight=0.7),
+        )
+        assert [c["chunk_id"] for c in base_res["data"]["chunks"]] == [
+            c["chunk_id"] for c in neut_res["data"]["chunks"]
+        ]
+
+        # 2. Emit source-level negative signal across both chunks of filing_old.txt
+        #    with propagate=True -> ripples onto Legacy Program via doc_mentions!
+        old_receipts = await rag.emit_source_signal(
+            "filing_old.txt", "freshness", -1.0, propagate=True
+        )
+        assert len(old_receipts) == 2
+        v_ent_old = await rag.store.client.get_vertex("entities", realm, ent_old.id)
+        assert v_ent_old.signal_value("freshness") < 0.0
+
+        # Emit positive signal on filing_new.txt.
+        new_receipts = await rag.emit_source_signal("filing_new.txt", "freshness", 1.0)
+        assert len(new_receipts) == 1
+
+        # 3. Verify get_top_documents_by_signal ranks c_new highest and old chunks lowest.
+        top_docs = await rag.get_top_documents_by_signal("freshness", limit=5)
+        assert top_docs[0][0].id == c_new.id
+        assert top_docs[0][1] > 0.7
+
+        # 4. Retrieval modulation promotes c_new to rank 1 and attaches signals tag.
+        mod_res = await rag.query_data(
+            "boeing aircraft safety",
+            QueryParam(
+                mode="naive",
+                top_k=5,
+                signal_channel="freshness",
+                signal_weight=0.7,
+                include_signals_in_context=True,
+            ),
+        )
+        mod_chunks = mod_res["data"]["chunks"]
+        assert mod_chunks[0]["chunk_id"] == c_new.id
+        assert mod_chunks[0]["signals"]["freshness"] > 0.7
+
+        # 5. min_signal=-0.2 filters out BOTH stale chunks of filing_old.txt completely!
+        filt_res = await rag.query_data(
+            "boeing aircraft safety",
+            QueryParam(
+                mode="naive",
+                top_k=5,
+                signal_channel="freshness",
+                signal_weight=0.7,
+                min_signal=-0.2,
+                include_signals_in_context=True,
+            ),
+        )
+        filt_ids = {c["chunk_id"] for c in filt_res["data"]["chunks"]}
+        assert c_new.id in filt_ids
+        assert c_old_1.id not in filt_ids
+        assert c_old_2.id not in filt_ids
+
+        # 6. clear_source_signal retracts both chunks and the rippled entity back to 0.
+        clr_receipts = await rag.clear_source_signal(
+            "filing_old.txt", "freshness", propagate=True
+        )
+        assert len(clr_receipts) == 2
+        v_ent_after = await rag.store.client.get_vertex("entities", realm, ent_old.id)
+        assert v_ent_after.signal_value("freshness") == pytest.approx(0.0, abs=1e-6)
+    finally:
+        await _drop_schema(rag, realm)
+
+
+@pytest.mark.asyncio
+async def test_ripple_policy_hub_exclusion_and_relation_filters():
+    realm = f"rag_sig_hub_{uuid.uuid4().hex[:8]}"
+    rag = await _make_rag(realm=realm, enable_signals=True)
+    try:
+        emb = fake_embed("computing history")
+        e_ae = await rag.store.upsert_entity("Analytical Engine", "System", "AE", emb)
+        e_hub = await rag.store.upsert_entity("Charles Babbage", "Person", "Shared Hub", emb)
+        e_de = await rag.store.upsert_entity("Difference Engine", "System", "DE", emb)
+        e_ada = await rag.store.upsert_entity("Ada Lovelace", "Person", "Ada", emb)
+
+        await rag.store.add_relation(e_ae, e_hub, "DESIGNED_BY", "AE -> Hub", confidence=0.9)
+        await rag.store.add_relation(e_hub, e_de, "DESIGNED", "Hub -> DE", confidence=0.9)
+        await rag.store.add_relation(e_ae, e_ada, "DOCUMENTED_BY", "AE -> Ada", confidence=0.9)
+        # Weak edge to test min_edge_weight
+        e_weak = await rag.store.upsert_entity("Weak Note", "Note", "Weak", emb)
+        await rag.store.add_relation(e_ae, e_weak, "MENTIONED_IN", "Weak link", confidence=0.2)
+
+        # Policy blocking the shared bridge hub + weak edges + MENTIONED_IN
+        isolated_policy = build_rag_ripple_policy(
+            kind="entity",
+            scope="space",
+            max_hops=2,
+            hop_decay=0.6,
+            exclude_entity_ids=[str(e_hub.id)],
+            exclude_relation_types=["MENTIONED_IN"],
+            min_edge_weight=0.5,
+        )
+        await rag.emit_entity_signal(
+            e_ae.id, "cluster_focus", 1.0, policy=isolated_policy, propagate=True
+        )
+
+        v_ada = await rag.store.client.get_vertex("entities", realm, e_ada.id)
+        v_hub = await rag.store.client.get_vertex("entities", realm, e_hub.id)
+        v_de = await rag.store.client.get_vertex("entities", realm, e_de.id)
+        v_weak = await rag.store.client.get_vertex("entities", realm, e_weak.id)
+
+        assert v_ada.signal_value("cluster_focus") > 0.0
+        assert v_hub.signal_value("cluster_focus") == pytest.approx(0.0, abs=1e-6)
+        assert v_de.signal_value("cluster_focus") == pytest.approx(0.0, abs=1e-6)
+        assert v_weak.signal_value("cluster_focus") == pytest.approx(0.0, abs=1e-6)
+
+        # Also test relation_types allowlist: only DOCUMENTED_BY allowed.
+        allow_policy = build_rag_ripple_policy(
+            kind="entity",
+            scope="space",
+            max_hops=2,
+            hop_decay=0.6,
+            relation_types=["documented_by"],
+        )
+        await rag.emit_entity_signal(
+            e_ae.id, "doc_only", 1.0, policy=allow_policy, propagate=True
+        )
+        v_ada2 = await rag.store.client.get_vertex("entities", realm, e_ada.id)
+        v_hub2 = await rag.store.client.get_vertex("entities", realm, e_hub.id)
+        assert v_ada2.signal_value("doc_only") > 0.0
+        assert v_hub2.signal_value("doc_only") == pytest.approx(0.0, abs=1e-6)
     finally:
         await _drop_schema(rag, realm)
