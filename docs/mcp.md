@@ -375,6 +375,11 @@ By default, `RAG_REALM` is automatically derived from the git repository root (`
 | `OPENAI_API_BASE` | `http://localhost:4000/v1` | OpenAI-compatible router endpoint (`LiteLLM`, `OpenRouter`, `vLLM`, `Ollama`). |
 | `MCP_TRANSPORT` | `stdio` | `stdio` or `streamable-http`. |
 | `MCP_HOST` / `MCP_PORT` | `127.0.0.1` / `8080` | Bind address and port for `streamable-http`. |
+| `RAG_ENABLE_SIGNALS` | `0` | Set `1` to enable the opt-in Signals layer (`trust`, `salience`, `relevance`, custom channels). |
+| `RAG_SIGNAL_SCOPE` | `space` | Signal ripple boundary (`space` or `realm`). |
+| `RAG_USE_SIGNALS_IN_RETRIEVAL` | `0` | Set `1` to modulate and filter entities, relations, concepts, and document chunks during retrieval. |
+| `RAG_RETRIEVAL_MIN_SIGNAL` | *(unset)* | Optional floor in `[-1, 1]` to filter out stale or low-trust items during retrieval. |
+| `RAG_AUTO_REINFORCE_SALIENCE` | `0` | Set `1` to automatically reinforce `salience` on retrieved entities. |
 
 ---
 
