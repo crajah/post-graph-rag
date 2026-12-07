@@ -982,3 +982,41 @@ and refusal wording on Q8, rather than a retrieval gain. Furthermore, `qwen3:8b`
 under strict `FINANCIAL_PROMPT` extracted only 5 relations across the 5 transcripts,
 so most answers drew from raw document chunks. The clean conclusion here is **zero
 accuracy regression** across both answerable and unanswerable ECT-QA slices.
+
+### 5. Multi-year SEC 10-K source contamination and single-call retraction recovery (`evaluation/signals_retraction_eval.py`)
+
+4 real conflicting Boeing SEC 10-K filings (`FY2006`, `FY2018`, `FY2020`, `FY2024`;
+39 entities, 35 relations) queried with 8 current-state FY2024 financial and
+operational questions on local Ollama (`qwen3-8b-nothink` + `nomic-embed-text`,
+\$0.00 API cost):
+
+| Stage | Correct / Total | Accuracy | Stale-Chunk Contamination Rate | Better / Worse / Unchanged |
+| :--- | ---: | ---: | ---: | :--- |
+| `contaminated_baseline` (`enable_signals=False`) | 7 / 8 | 87.5% | 75.0% (`3/4` per query) | - |
+| **`source_retracted`** (`emit_source_signal` + `min_signal=-0.2`) | **7 / 8** | **87.5%** | **0.0%** (`0/1` per query) | **0 / 0 / 8** |
+
+Governance and reversibility invariants verified on the same live PostgreSQL 18 realm:
+- **Non-destructive audit preservation:** `True` (all historical chunks remain queryable when `min_signal` is unset).
+- **Single-call source ripple (`doc_mentions`):** 39 entities updated automatically from `emit_source_signal(..., propagate=True)`.
+- **Exact retraction recovery (`clear_source_signal`):** max document residual `0.000000`, max entity residual `0.000000`.
+
+### 6. Paired LoCoMo 5-category benchmark (`evaluation/locomo/signals_locomo_eval.py`)
+
+Official Snap Research [LoCoMo](https://github.com/snap-research/locomo) dataset
+(`evaluation/locomo/fetch.sh` downloads `locomo10.json`, gitignored), Conv 0
+sessions D1..D4 (28 entities, 26 relations; 22 official questions spanning all
+5 benchmark categories), paired on the identical graph with identical query
+keywords on local Ollama (`qwen3-8b-nothink` + `nomic-embed-text`, \$0.00 API cost):
+
+| Official LoCoMo Category | N | Baseline (`enable_signals=False`) | Signals (`auto_reinforce_salience=True`) |
+| :--- | ---: | ---: | ---: |
+| Multi-Hop | 5 | 4 / 5 (80.0%) | 4 / 5 (80.0%) |
+| Temporal | 5 | 3 / 5 (60.0%) | 3 / 5 (60.0%) |
+| Open-Domain | 2 | 1 / 2 (50.0%) | 1 / 2 (50.0%) |
+| Single-Hop | 5 | 4 / 5 (80.0%) | **5 / 5 (100.0%)** |
+| Adversarial (false-premise / swapped-speaker) | 5 | **5 / 5 (100.0%)** | **5 / 5 (100.0%)** |
+| **Overall** | **22** | **17 / 22 (77.3%)** | **18 / 22 (81.8%, +4.5 pts, +1/-0/=21)** |
+
+Notable observations on an 8B local model:
+- **100.0% (5/5) Adversarial speaker-attribution accuracy** in both arms: every swapped-speaker trap question was caught and corrected rather than hallucinated.
+- **`auto_reinforce_salience` flipped Single-Hop to 100.0% (5/5)** (`+1 / -0 / =21`, zero regressions), surfacing Caroline's adoption-agency summer plans cleanly while promoting core recurring entities (`Caroline`: `0.9973`, `Melanie`: `0.9973`, `LGBTQ Support Group`: `0.9879`).

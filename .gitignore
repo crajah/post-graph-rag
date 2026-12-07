@@ -225,6 +225,7 @@ evaluation/lightrag_work/
 evaluation/lightrag_stats.json
 evaluation/dumas/
 reports/
+evaluation/locomo/locomo10.json
 evaluation/sec_boeing/
 
 # Local agent/session state
