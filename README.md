@@ -132,7 +132,7 @@ gemini mcp add -e POSTGRES_URI="postgresql://..." post-graph-rag uvx -- --from "
 
 ### Using the MCP once connected
 
-Talk to your assistant in plain English — it calls the 7 built-in MCP tools automatically:
+Talk to your assistant in plain English: it calls the **21 built-in MCP tools** automatically (the 7 core memory tools below, plus 14 concept, ontology, and signals tools in [docs/mcp.md](docs/mcp.md)):
 
 | What you ask | Tool called | What happens |
 | :--- | :--- | :--- |
@@ -965,7 +965,7 @@ Built on `post-graph>=1.19.0`, the Signals layer adds continuous-time, exponenti
 - **Bi-temporal & hub-safe ripple propagation:** Emitting on an entity, concept, relation, or document ripples across active edges only (automatically skipping expired `t_expired`, superseded `superseded_by`, and dormant `dormant_since` edges; flipping sign across `negated=True` when `allow_sign_inversion=True`; and honoring `signal_scope="space"` isolation). `build_rag_ripple_policy()` supports opt-in `exclude_entity_ids` (to stop cross-cluster bleed across high-degree bridge hubs), `relation_types`, `exclude_relation_types`, and `min_edge_weight`.
 - **Full-stack retrieval modulation & hard filtering (`1.26.0`):** `QueryParam(signal_channel=..., signal_weight=..., min_signal=..., include_signals_in_context=True)` modulates and filters **entities, relations, concepts, and raw document chunks** together, strictly neutral (`1.0x`) when items carry no signal. `emit_source_signal()` / `clear_source_signal()` signal all chunks of a `doc_key` / `source` / `document` in one call, and `emit_document_signal(..., propagate=True)` ripples onto mentioned entities via `doc_mentions`.
 - **Cold-start inference & auto-salience:** `infer_entity_signal()`, `infer_entity_signals()`, `infer_relation_signal()`, and `infer_relations_for_entity()` infer soft signals for unlabeled nodes/pairs from neighborhood evidence; `auto_reinforce_salience=True` automatically strengthens retrieved entities on access.
-- **Verified locally on Ollama (`qwen3:8b` + `nomic-embed-text`, `$0.00` API cost):** 100% zero-signal rank neutrality; `0.0` leakage across expired edges and spaces; exact half-life decay (`max_err=0.000000`); stale FY2006 chunks eliminated (`1.0 -> 0.0`) on multi-year Boeing 10-K filings; and paired LongMemEval `knowledge-update` accuracy lifted from **50.0% (2/4)** baseline / relation-only to **100.0% (4/4, +50 pts)** when filtering both relations and document chunks with `min_signal=-0.2` (see [evaluation/README.md](evaluation/README.md)).
+- **Verified locally on Ollama (`qwen3:8b` + `nomic-embed-text`, `$0.00` API cost):** 100% zero-signal rank neutrality; `0.0` leakage across expired edges and spaces; exact half-life decay and retraction residuals (`0.000000`); stale-chunk contamination dropped `75.0% -> 0.0%` on multi-year Boeing 10-K filings (`87.5%` preserved); paired LongMemEval `knowledge-update` accuracy lifted **50.0% -> 100.0% (4/4, +50 pts)**; and paired 5-category LoCoMo accuracy lifted **77.3% -> 81.8% (+4.5 pts, 100% Single-Hop, 100% Adversarial)** (see [evaluation/README.md](evaluation/README.md)).
 
 ```python
 from post_graph_rag import GraphRAG, QueryParam, RAGConfig, build_rag_ripple_policy
@@ -995,6 +995,15 @@ await rag.emit_entity_signal("737-9", "trust", +1.0, policy=policy, propagate=Tr
 # Retrieval automatically filters stale chunks/relations below min_signal=-0.2
 res = await rag.query("What are Boeing's current operational risks?", QueryParam(mode="mix"))
 ```
+
+### Batched Provenance, UPDATE-Only Tombstoning, and Vector Similarity (`1.27.0`)
+
+Built on `post-graph>=1.20.0`, `1.27.0` hardens production governance, retrieval observability, and billing resilience:
+
+- **Batched document provenance (`include_provenance`):** Pass `QueryParam(include_provenance=True)` or set `RAGConfig(include_provenance=True)` (`RAG_INCLUDE_PROVENANCE=1`) to attach sorted, deduplicated `source_doc_keys: list[str]` onto every entity and relationship returned by `query_data()` via batched set-based queries (no N+1 round trips).
+- **Zero-`DELETE` document tombstoning (`tombstone_document`):** `await rag.tombstone_document(doc_key, space=..., reason=...)` retires a document using strictly `SELECT` and `UPDATE` statements (zero SQL `DELETE`), compatible with least-privilege PostgreSQL roles. Tombstoned chunks are excluded from vector search, mention expansion, dormancy counts, and provenance resolution while withdrawing relation sources and marking sole-source entities dormant immediately.
+- **Cosine distance & similarity on retrieval (`query_data`):** Every chunk and entity returned by `query_data()` exposes `"distance"` (`float | None`) and `"similarity"` (`1.0 - distance`).
+- **Explicit `doc_key` deduplication & billing fail-fast:** `index_text()` honors explicit `metadata["doc_key"]` during `skip_unchanged_documents` and re-index replacement; `LLMService` fails fast on HTTP `401`/`402`/`403` and exhausted rate limits (with opt-in `RAG_FAILOVER_ON_402=1` when fallback across providers is desired).
 
 ---
 
