@@ -1,7 +1,9 @@
 """Graph Store implementation wrapping post-graph and pgvector."""
 import asyncio
+import dataclasses
 import json
 import logging
+import math
 import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
@@ -43,6 +45,8 @@ from post_graph_rag.signals import (
     SignalSpec,
     build_default_rag_signal_specs,
     build_rag_ripple_policy,
+    is_edge_active_for_ripple,
+    with_excluded_entity_ids,
 )
 
 logger = logging.getLogger(__name__)
@@ -1659,6 +1663,8 @@ class RAGGraphStore:
                 json.dumps(payload), self.realm, int(row["id"]),
             )
             superseded.append(str(row["id"]))
+        if superseded:
+            await self._maybe_demote_superseded_relations(superseded)
         return superseded
 
     async def supersede_opposite_polarity(
@@ -1926,7 +1932,41 @@ class RAGGraphStore:
                 json.dumps(payload), self.realm, int(edge_id),
             )
             superseded.append(str(edge_id))
+        if superseded:
+            await self._maybe_demote_superseded_relations(superseded)
         return superseded
+
+    async def _maybe_demote_superseded_relations(self, edge_ids: Sequence[str]) -> None:
+        """Best-effort negative signal emission on newly superseded relation edges.
+
+        Active only when both ``enable_signals`` and
+        ``auto_demote_superseded_signals`` are enabled. Never raises so indexing
+        and supersession are never broken by signal errors.
+        """
+        if not (
+            edge_ids
+            and self.config.enable_signals
+            and self.config.auto_demote_superseded_signals
+        ):
+            return
+        channel = (self.config.auto_demote_superseded_channel or "trust").strip() or "trust"
+        delta = float(self.config.auto_demote_superseded_delta)
+        if not math.isfinite(delta) or delta == 0.0:
+            return
+        for eid in edge_ids:
+            try:
+                await self.emit_relation_signal(
+                    str(eid),
+                    channel,
+                    delta,
+                    propagate=False,
+                )
+            except Exception as e:
+                logger.warning(
+                    "Auto-demote signal on superseded relation %s failed (non-fatal): %s",
+                    eid,
+                    e,
+                )
 
     async def add_doc_mention(self, doc_vertex: Vertex, entity_vertex: Vertex, space: Optional[str] = None) -> Optional[Edge]:
         """Link a document chunk to an entity it mentions, at most once.
@@ -4922,19 +4962,21 @@ class RAGGraphStore:
             now=now,
         )
 
-    async def _resolve_document_chunk_ids(
+    async def _resolve_document_chunks_and_active(
         self,
         doc_key_or_source: str,
         *,
         space: Optional[str] = None,
-    ) -> List[str]:
-        """Resolve all chunk vertex IDs belonging to a document by ``doc_key``, ``source``, or ``document``."""
+        scope_override: Optional[str] = None,
+    ) -> Tuple[List[str], Set[str], Optional[str]]:
+        """Resolve matching chunk IDs and all active (non-tombstoned) chunk IDs in scope."""
         key = str(doc_key_or_source).strip()
-        if not key:
-            return []
+        eff_scope = scope_override or self._validated_signal_scope()
         eff_space = space if space is not None else (
-            None if self._validated_signal_scope() == "realm" else self.space
+            None if eff_scope == "realm" else self.space
         )
+        if not key:
+            return [], set(), eff_space
         chunks = await self.client.get_vertices(
             "documents",
             self.realm,
@@ -4943,18 +4985,113 @@ class RAGGraphStore:
             include_signals=False,
         )
         matched: List[str] = []
+        active_ids: Set[str] = set()
         for v in chunks:
             payload = v.payload if isinstance(v.payload, dict) else {}
             if payload.get("tombstoned") is True or payload.get("tombstoned_at") is not None:
                 continue
+            vid = str(v.id)
+            active_ids.add(vid)
             if (
-                str(v.id) == key
+                vid == key
                 or payload.get("doc_key") == key
                 or payload.get("source") == key
                 or payload.get("document") == key
             ):
-                matched.append(str(v.id))
+                matched.append(vid)
+        return matched, active_ids, eff_space
+
+    async def _resolve_document_chunk_ids(
+        self,
+        doc_key_or_source: str,
+        *,
+        space: Optional[str] = None,
+    ) -> List[str]:
+        """Resolve all chunk vertex IDs belonging to a document by ``doc_key``, ``source``, or ``document``."""
+        matched, _, _ = await self._resolve_document_chunks_and_active(
+            doc_key_or_source, space=space
+        )
         return matched
+
+    async def _find_shared_hub_entity_ids(
+        self,
+        target_chunk_ids: Sequence[str],
+        active_chunk_ids: Set[str],
+        *,
+        eff_space: Optional[str],
+    ) -> Set[str]:
+        """Find entity IDs mentioned by both target chunks and at least one other active chunk."""
+        target_set = {str(cid) for cid in target_chunk_ids}
+        other_active_chunks = active_chunk_ids - target_set
+        if not target_set or not other_active_chunks:
+            return set()
+        mention_edges = await self.client.get_edges(
+            "doc_mentions",
+            self.realm,
+            space=eff_space,
+            include_embedding=False,
+            include_signals=False,
+        )
+        mentioned_by_target: Set[str] = set()
+        mentioned_by_other: Set[str] = set()
+        for edge in mention_edges:
+            if not is_edge_active_for_ripple(edge):
+                continue
+            fid = str(edge.from_id)
+            tid = str(edge.to_id)
+            if fid in target_set:
+                mentioned_by_target.add(tid)
+            elif fid in other_active_chunks:
+                mentioned_by_other.add(tid)
+        return mentioned_by_target & mentioned_by_other
+
+    def _derive_source_ripple_args(
+        self,
+        *,
+        shared_hub_ids: Set[str],
+        spec: Optional[SignalSpec],
+        policy: Optional[RipplePolicy],
+        eff_scope: str,
+        now: Optional[datetime],
+    ) -> Tuple[Optional[SignalSpec], Optional[RipplePolicy]]:
+        """Derive non-mutated ``(spec, policy)`` merging *shared_hub_ids* into exclusions."""
+        if not shared_hub_ids:
+            return spec, policy
+        sorted_hubs = sorted(shared_hub_ids)
+        if policy is not None:
+            return spec, with_excluded_entity_ids(policy, sorted_hubs, now=now)
+        if spec is not None:
+            base_pol = spec.policy
+            if base_pol.edge_tables is not None and "doc_mentions" not in base_pol.edge_tables:
+                derived_pol = build_rag_ripple_policy(
+                    kind="document",
+                    scope=base_pol.scope or eff_scope,
+                    max_hops=1,
+                    max_targets=base_pol.max_targets,
+                    min_magnitude=base_pol.min_magnitude,
+                    hop_decay=base_pol.hop_decay,
+                    degree_damping=base_pol.degree_damping,
+                    allow_sign_inversion=base_pol.allow_sign_inversion,
+                    use_embedding_similarity=base_pol.use_embedding_similarity,
+                    edge_signal=base_pol.edge_signal,
+                    path_aggregation=base_pol.path_aggregation,
+                    direction=base_pol.direction,
+                    materialize_edges=base_pol.materialize_edges,
+                    exclude_entity_ids=sorted_hubs,
+                    now=now,
+                )
+            else:
+                derived_pol = with_excluded_entity_ids(base_pol, sorted_hubs, now=now)
+            derived_spec = dataclasses.replace(spec, policy=derived_pol)
+            return derived_spec, derived_pol
+        derived_pol = build_rag_ripple_policy(
+            kind="document",
+            scope=eff_scope,
+            max_hops=1,
+            exclude_entity_ids=sorted_hubs,
+            now=now,
+        )
+        return None, derived_pol
 
     async def emit_source_signal(
         self,
@@ -4967,11 +5104,47 @@ class RAGGraphStore:
         half_life_seconds: Optional[float] = None,
         squash: Optional[str] = None,
         propagate: bool = False,
+        exclude_shared_hubs: bool = False,
         space: Optional[str] = None,
         now: Optional[datetime] = None,
     ) -> List[RippleReceipt]:
-        """Emit an additive signal across every chunk matching ``doc_key``, ``source``, or ``document``."""
-        chunk_ids = await self._resolve_document_chunk_ids(doc_key_or_source, space=space)
+        """Emit an additive signal across every chunk matching ``doc_key``, ``source``, or ``document``.
+
+        When ``exclude_shared_hubs=True`` and ``propagate=True``, entities mentioned
+        by both the target document chunks and at least one other active
+        (non-tombstoned) document chunk in the same scope are merged into the
+        ripple policy's ``exclude_entity_ids`` without mutating caller-supplied
+        ``spec`` or ``policy``.
+        """
+        eff_scope = (
+            policy.scope
+            if policy is not None and policy.scope
+            else (
+                spec.policy.scope
+                if spec is not None and spec.policy.scope
+                else self._validated_signal_scope()
+            )
+        )
+        chunk_ids, active_ids, eff_space = await self._resolve_document_chunks_and_active(
+            doc_key_or_source, space=space, scope_override=eff_scope
+        )
+        if not chunk_ids:
+            return []
+
+        eff_spec = spec
+        eff_policy = policy
+        if propagate and exclude_shared_hubs:
+            shared_hub_ids = await self._find_shared_hub_entity_ids(
+                chunk_ids, active_ids, eff_space=eff_space
+            )
+            eff_spec, eff_policy = self._derive_source_ripple_args(
+                shared_hub_ids=shared_hub_ids,
+                spec=spec,
+                policy=policy,
+                eff_scope=eff_scope,
+                now=now,
+            )
+
         receipts: List[RippleReceipt] = []
         for cid in chunk_ids:
             receipts.append(
@@ -4979,8 +5152,8 @@ class RAGGraphStore:
                     cid,
                     signal_name,
                     delta,
-                    spec=spec,
-                    policy=policy,
+                    spec=eff_spec,
+                    policy=eff_policy,
                     half_life_seconds=half_life_seconds,
                     squash=squash,
                     propagate=propagate,
@@ -5000,19 +5173,48 @@ class RAGGraphStore:
         half_life_seconds: Optional[float] = None,
         squash: Optional[str] = None,
         propagate: bool = False,
+        exclude_shared_hubs: bool = False,
         space: Optional[str] = None,
         now: Optional[datetime] = None,
     ) -> List[RippleReceipt]:
         """Retract a direct signal across every chunk matching ``doc_key``, ``source``, or ``document``."""
-        chunk_ids = await self._resolve_document_chunk_ids(doc_key_or_source, space=space)
+        eff_scope = (
+            policy.scope
+            if policy is not None and policy.scope
+            else (
+                spec.policy.scope
+                if spec is not None and spec.policy.scope
+                else self._validated_signal_scope()
+            )
+        )
+        chunk_ids, active_ids, eff_space = await self._resolve_document_chunks_and_active(
+            doc_key_or_source, space=space, scope_override=eff_scope
+        )
+        if not chunk_ids:
+            return []
+
+        eff_spec = spec
+        eff_policy = policy
+        if propagate and exclude_shared_hubs:
+            shared_hub_ids = await self._find_shared_hub_entity_ids(
+                chunk_ids, active_ids, eff_space=eff_space
+            )
+            eff_spec, eff_policy = self._derive_source_ripple_args(
+                shared_hub_ids=shared_hub_ids,
+                spec=spec,
+                policy=policy,
+                eff_scope=eff_scope,
+                now=now,
+            )
+
         receipts: List[RippleReceipt] = []
         for cid in chunk_ids:
             receipts.append(
                 await self.clear_document_signal(
                     cid,
                     signal_name,
-                    spec=spec,
-                    policy=policy,
+                    spec=eff_spec,
+                    policy=eff_policy,
                     half_life_seconds=half_life_seconds,
                     squash=squash,
                     propagate=propagate,

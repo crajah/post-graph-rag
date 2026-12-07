@@ -310,6 +310,7 @@ def clean_mcp_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
         "MCP_FASTEMBED_MODEL",
         "MCP_ALLOWED_ROOTS",
         "RAG_CONTRADICTION_DETECTION",
+        "RAG_INCLUDE_PROVENANCE",
     ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("POSTGRES_URI", TEST_POSTGRES_URI)

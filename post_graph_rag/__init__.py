@@ -19,6 +19,7 @@ from post_graph_rag.errors import (
     SchemaError,
 )
 from post_graph_rag.extractor import (
+    CONVERSATIONAL_PROMPT,
     Entity,
     ExtractionResult,
     GraphExtractor,
@@ -92,6 +93,7 @@ from post_graph_rag.signals import (
     format_signal_tag,
     make_rag_attenuation_metric,
     modulate_score,
+    with_excluded_entity_ids,
 )
 
 __version__ = "1.27.0"
@@ -163,6 +165,7 @@ __all__ = [
     "RagLlmUsageEvent",
     "RagLlmUsageCallback",
     "GraphExtractor",
+    "CONVERSATIONAL_PROMPT",
     "Entity",
     "Triple",
     "ExtractionResult",
@@ -189,4 +192,5 @@ __all__ = [
     "modulate_score",
     "evaluate_signal_map",
     "format_signal_tag",
+    "with_excluded_entity_ids",
 ]

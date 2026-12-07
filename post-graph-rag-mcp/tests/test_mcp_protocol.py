@@ -29,6 +29,7 @@ EXPECTED_TOOLS = {
     "ingest_documents",
     "changes_since",
     "configure_memory_rules",
+    "tombstone_document",
     "seed_concepts",
     "ground_to_concept",
     "build_concepts",

@@ -1020,3 +1020,27 @@ keywords on local Ollama (`qwen3-8b-nothink` + `nomic-embed-text`, \$0.00 API co
 Notable observations on an 8B local model:
 - **100.0% (5/5) Adversarial speaker-attribution accuracy** in both arms: every swapped-speaker trap question was caught and corrected rather than hallucinated.
 - **`auto_reinforce_salience` flipped Single-Hop to 100.0% (5/5)** (`+1 / -0 / =21`, zero regressions), surfacing Caroline's adoption-agency summer plans cleanly while promoting core recurring entities (`Caroline`: `0.9973`, `Melanie`: `0.9973`, `LGBTQ Support Group`: `0.9879`).
+
+### 7. `v1.27.0` batched provenance, `UPDATE`-only tombstoning, and cosine similarity (`evaluation/v127_provenance_tombstone_eval.py`)
+
+Real SEC Boeing 10-K filings (`FY2006`, `FY2018`, `FY2020`, `FY2024`) plus `evaluation/corpus/` excerpts indexed into PostgreSQL 18 with local Ollama `nomic-embed-text` (768-d, \$0.00 API cost, 0 chat calls, 0 raw SQL):
+
+| Invariant | Measured Result | Verdict |
+| :--- | :--- | :--- |
+| Batched `source_doc_keys` (`include_provenance=True`) | **13/13** entities (`P=1.0000, R=1.0000, F1=1.0000`) and **12/12** relations (`P=1.0000, R=1.0000, F1=1.0000`); default `False` omits field on 100% of items | PASS |
+| Cosine `distance` and `similarity` on `query_data()` | Checked **40 chunks** and **65 entities**; max `|similarity - (1.0 - distance)| = 0.00e+00`, 100% monotonic ranking | PASS |
+| Explicit `metadata["doc_key"]` dedup | Unchanged re-index skipped cleanly (`0` extra embedding calls, `0.63 ms`); modified v2 replaced cleanly | PASS |
+| `UPDATE`-only `tombstone_document()` | Stale chunk leak dropped **`75.0% -> 0.0%` (`0/5`)**, `0` stale entity/relation leaks (`8/8` sole-source entities dormant), shared `Boeing` `source_doc_keys` shrunk strictly to `FY2024`, **`4/4` rows preserved (`0` SQL `DELETE`s)** | PASS |
+| Cross-space isolation | Mirror space holding identical `doc_key`s remained **100% untouched** (`0/4` tombstoned, `0/13` dormant) | PASS |
+
+### 8. Multi-tenant scale, concurrency, and signal-ripple stress benchmark (`evaluation/scale_multitenant_stress_eval.py`)
+
+2 disposable `schema_per_realm=True` realms x 3 spaces (**6 isolated tenant partitions**), **150 real chunks** from `evaluation/sec_boeing/` and `evaluation/corpus/`, **315 entities**, **527 relations**, and **807 `doc_mentions` edges** indexed with local Ollama `nomic-embed-text` (768-d, \$0.00 API cost):
+
+| Dimension | Measured Result | Verdict |
+| :--- | :--- | :--- |
+| 24 concurrent `query_data(include_provenance=True)` (`asyncio.gather`) | Completed in **1.642s (14.62 QPS)**; **0.0%** cross-realm leak, **0.0%** cross-space leak | PASS |
+| `pgvector` HNSW recall under concurrency | **Recall@5 = 100.0% (24/24)**, **Recall@10 = 100.0% (24/24)** (22 at rank 1, 2 at rank 2) | PASS |
+| Provenance under concurrency | **240/240** entities and **2,108/2,108** relations carried exact tenant-local `source_doc_keys` (`0` cross-tenant leaks) | PASS |
+| Multi-hop entity & source ripple at scale | Entity ripple reached 33 nodes across 3 hops with strictly monotonic decay (`0.9051 -> 0.6606 -> 0.4114 -> 0.2218`); source ripple updated 13 chunks + 24 entities; **`0`** leaked vertices across all 5 sibling/foreign partitions | PASS |
+| Exact retraction residual across all 465 vertices | `clear_entity_signal` + `clear_source_signal`: **`0.000000`** max residual across all 315 entities + 150 chunks | PASS |

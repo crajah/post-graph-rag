@@ -13,6 +13,7 @@ Builds on ``post-graph>=1.19.0`` Signals with knowledge-graph-specific rules:
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from datetime import datetime
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
@@ -25,7 +26,7 @@ from post_graph import (
     SignalSpec,
     evaluate_signal_channel,
 )
-from post_graph.signals import cosine_similarity, utc_now
+from post_graph.signals import compute_step_attenuation, cosine_similarity, utc_now
 
 SIGNAL_VERTEX_TABLES: Tuple[str, ...] = ("entities", "concepts", "documents", "communities")
 SIGNAL_EDGE_TABLES: Tuple[str, ...] = (
@@ -135,8 +136,12 @@ def make_rag_attenuation_metric(
         if blocked_nodes:
             src_id = str(getattr(src, "id", ""))
             dst_id = str(getattr(dst, "id", ""))
+            src_is_entity = getattr(src, "table_name", None) in (None, "entities")
+            dst_is_entity = getattr(dst, "table_name", None) in (None, "entities")
             # Never propagate *out of* a blocked bridge hub on hop > 1, nor *into* one
-            if dst_id in blocked_nodes or (hop > 1 and src_id in blocked_nodes):
+            if (dst_is_entity and dst_id in blocked_nodes) or (
+                hop > 1 and src_is_entity and src_id in blocked_nodes
+            ):
                 return 0.0
 
         rel_type = str(getattr(edge, "relation_type", "") or "").strip().lower()
@@ -250,6 +255,41 @@ def build_rag_ripple_policy(
             now=now,
         ),
     )
+
+
+def with_excluded_entity_ids(
+    policy: RipplePolicy,
+    exclude_entity_ids: Sequence[str],
+    *,
+    now: Optional[datetime] = None,
+) -> RipplePolicy:
+    """Return a derived ``RipplePolicy`` that additionally blocks *exclude_entity_ids*.
+
+    Never mutates *policy*. Preserves any existing ``metric_fn`` (including prior
+    ``exclude_entity_ids``, relation filters, and weight floors) or declarative
+    policy fields when ``metric_fn`` is unset.
+    """
+    blocked = frozenset(str(nid) for nid in exclude_entity_ids if str(nid))
+    if not blocked:
+        return dataclasses.replace(policy)
+
+    orig_metric = policy.metric_fn
+    ts_now = utc_now(now)
+
+    def _wrapped_metric(src: Any, edge: Any, dst: Any, hop: int) -> float:
+        src_id = str(getattr(src, "id", ""))
+        dst_id = str(getattr(dst, "id", ""))
+        src_is_entity = getattr(src, "table_name", None) in (None, "entities")
+        dst_is_entity = getattr(dst, "table_name", None) in (None, "entities")
+        if (dst_is_entity and dst_id in blocked) or (
+            hop > 1 and src_is_entity and src_id in blocked
+        ):
+            return 0.0
+        if orig_metric is not None:
+            return float(orig_metric(src, edge, dst, hop))
+        return float(compute_step_attenuation(src, edge, dst, hop, policy, now=ts_now))
+
+    return dataclasses.replace(policy, metric_fn=_wrapped_metric)
 
 
 def build_default_rag_signal_specs(scope: str = "space") -> Dict[str, SignalSpec]:
@@ -367,4 +407,5 @@ __all__ = [
     "make_rag_attenuation_metric",
     "modulate_score",
     "normalize_rag_edge_weight",
+    "with_excluded_entity_ids",
 ]

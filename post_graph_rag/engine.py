@@ -3512,6 +3512,7 @@ Reference Document List:
         half_life_seconds: Optional[float] = None,
         squash: Optional[str] = None,
         propagate: bool = False,
+        exclude_shared_hubs: bool = False,
         space: Optional[str] = None,
         now: Optional[datetime] = None,
     ) -> List[RippleReceipt]:
@@ -3525,6 +3526,7 @@ Reference Document List:
             half_life_seconds=half_life_seconds,
             squash=squash,
             propagate=propagate,
+            exclude_shared_hubs=exclude_shared_hubs,
             space=space,
             now=now,
         )
@@ -3539,6 +3541,7 @@ Reference Document List:
         half_life_seconds: Optional[float] = None,
         squash: Optional[str] = None,
         propagate: bool = False,
+        exclude_shared_hubs: bool = False,
         space: Optional[str] = None,
         now: Optional[datetime] = None,
     ) -> List[RippleReceipt]:
@@ -3551,6 +3554,7 @@ Reference Document List:
             half_life_seconds=half_life_seconds,
             squash=squash,
             propagate=propagate,
+            exclude_shared_hubs=exclude_shared_hubs,
             space=space,
             now=now,
         )

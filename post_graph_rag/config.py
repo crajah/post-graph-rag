@@ -617,6 +617,17 @@ class RAGConfig:
     auto_reinforce_salience_delta: float = field(
         default_factory=lambda: float(_env("RAG_AUTO_REINFORCE_SALIENCE_DELTA", "0.15"))
     )
+    auto_demote_superseded_signals: bool = field(
+        default_factory=lambda: _env("RAG_AUTO_DEMOTE_SUPERSEDED_SIGNALS", "0").lower()
+        in ("1", "true", "yes")
+    )
+    auto_demote_superseded_channel: str = field(
+        default_factory=lambda: _env("RAG_AUTO_DEMOTE_SUPERSEDED_CHANNEL", "trust").strip()
+        or "trust"
+    )
+    auto_demote_superseded_delta: float = field(
+        default_factory=lambda: float(_env("RAG_AUTO_DEMOTE_SUPERSEDED_DELTA", "-0.75"))
+    )
 
     # Fatal auth/billing handling for LLMService. HTTP 402 / budget exhaustion
     # never retries the same model; set True only when fallback_models route to

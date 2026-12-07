@@ -132,7 +132,7 @@ gemini mcp add -e POSTGRES_URI="postgresql://..." post-graph-rag uvx -- --from "
 
 ### Using the MCP once connected
 
-Talk to your assistant in plain English: it calls the **21 built-in MCP tools** automatically (the 7 core memory tools below, plus 14 concept, ontology, and signals tools in [docs/mcp.md](docs/mcp.md)):
+Talk to your assistant in plain English: it calls the **22 built-in MCP tools** automatically (core memory tools below, plus `tombstone_document` and 14 concept, ontology, and signals tools in [docs/mcp.md](docs/mcp.md)):
 
 | What you ask | Tool called | What happens |
 | :--- | :--- | :--- |

@@ -192,7 +192,7 @@ def _format_mcp_relation(rel: dict[str, Any]) -> dict[str, Any]:
     superseded_by = (
         str(rel["superseded_by"]) if rel.get("superseded_by") is not None else None
     )
-    return {
+    out: dict[str, Any] = {
         "id": edge_id,
         "edge_id": edge_id,
         "subject": subj,
@@ -213,24 +213,38 @@ def _format_mcp_relation(rel: dict[str, Any]) -> dict[str, Any]:
         "asserted_at": rel.get("asserted_at"),
         "hops": rel.get("hops", 1),
     }
+    if "source_doc_keys" in rel:
+        out["source_doc_keys"] = list(rel["source_doc_keys"])
+    if "signals" in rel:
+        out["signals"] = dict(rel["signals"])
+    return out
 
 
 def _format_mcp_entity(ent: dict[str, Any]) -> dict[str, Any]:
     name = ent.get("name") or ent.get("entity_name")
     etype = ent.get("type") or ent.get("entity_type")
-    return {
+    out: dict[str, Any] = {
         "name": name,
         "type": etype,
         "entity_name": name,
         "entity_type": etype,
         "description": ent.get("description", ""),
     }
+    if ent.get("distance") is not None:
+        out["distance"] = float(ent["distance"])
+    if ent.get("similarity") is not None:
+        out["similarity"] = float(ent["similarity"])
+    if "source_doc_keys" in ent:
+        out["source_doc_keys"] = list(ent["source_doc_keys"])
+    if "signals" in ent:
+        out["signals"] = dict(ent["signals"])
+    return out
 
 
 def _format_mcp_chunk(chunk: dict[str, Any]) -> dict[str, Any]:
     meta = dict(chunk.get("metadata") or {})
     text = chunk.get("text") if chunk.get("text") is not None else chunk.get("content", "")
-    return {
+    out: dict[str, Any] = {
         "chunk_id": str(chunk["chunk_id"]) if chunk.get("chunk_id") is not None else None,
         "text": text,
         "content": text,
@@ -238,6 +252,13 @@ def _format_mcp_chunk(chunk: dict[str, Any]) -> dict[str, Any]:
         "document": meta.get("document"),
         "metadata": meta,
     }
+    if chunk.get("distance") is not None:
+        out["distance"] = float(chunk["distance"])
+    if chunk.get("similarity") is not None:
+        out["similarity"] = float(chunk["similarity"])
+    if "signals" in chunk:
+        out["signals"] = dict(chunk["signals"])
+    return out
 
 
 async def _serialize_delta_edge(
@@ -326,7 +347,7 @@ def create_mcp_server(
     host: str = "127.0.0.1",
     port: int = 8080,
 ) -> FastMCP:
-    """Construct the ``post-graph-rag`` FastMCP server with 7 tools, 3 resources, and 3 prompts."""
+    """Construct the ``post-graph-rag`` FastMCP server with 22 tools, 6 resources, and 3 prompts."""
     owns_manager = manager is None
     cfg = mcp_cfg or (manager.cfg if manager is not None else MCPServerConfig.from_env())
     mgr = manager if manager is not None else EngineManager(cfg)
@@ -521,6 +542,7 @@ def create_mcp_server(
         space: str | None = None,
         synthesize: bool = False,
         use_concepts: bool = False,
+        include_provenance: bool | None = None,
     ) -> dict[str, Any]:
         """Retrieve current truth from the knowledge graph (superseded relations excluded).
 
@@ -528,6 +550,8 @@ def create_mcp_server(
         full-text search via Reciprocal Rank Fusion (RRF). Pass concrete ``entity_keywords``
         (service, component, or person names) to sharpen entity seeding without extra LLM calls.
         Set ``use_concepts=True`` to include semantic concept overlay bridging and dossiers.
+        Set ``include_provenance=True`` to attach batched ``source_doc_keys`` to returned
+        entities and relationships (defaults to ``RAG_INCLUDE_PROVENANCE``, which is False).
         """
         if synthesize and not cfg.autonomous_llm_enabled:
             raise ValueError(
@@ -555,6 +579,7 @@ def create_mcp_server(
             space=target_space,
             include_superseded=False,
             use_concepts=use_concepts,
+            include_provenance=include_provenance,
         )
 
         data_res = await rag.query_data(question, param=param)
@@ -586,6 +611,7 @@ def create_mcp_server(
         top_k: int = 8,
         space: str | None = None,
         use_concepts: bool = False,
+        include_provenance: bool | None = None,
     ) -> dict[str, Any]:
         """Bi-temporal time-travel & audit query over valid time and/or belief time.
 
@@ -593,7 +619,9 @@ def create_mcp_server(
         date, and/or ``as_believed_at`` (an ISO-8601 ``recorded_at_watermark``) to audit
         what this memory store believed at that transaction instant prior to later restatements.
         When ``use_concepts=True``, concepts act strictly as a temporal-safe semantic bridge
-        with current-state dossiers suppressed.
+        with current-state dossiers suppressed. Set ``include_provenance=True`` to attach
+        batched ``source_doc_keys`` to returned entities and relationships (defaults to
+        ``RAG_INCLUDE_PROVENANCE``).
         """
         norm_as_of = as_of.strip() if (as_of and as_of.strip()) else None
         norm_believed = _normalize_iso_instant(as_believed_at)
@@ -621,6 +649,7 @@ def create_mcp_server(
             hl_keywords=hl_kw,
             space=target_space,
             use_concepts=use_concepts,
+            include_provenance=include_provenance,
         )
 
         data_res = await rag.query_data(question, param=param)
@@ -895,6 +924,38 @@ def create_mcp_server(
             "dark_entities": dark_rows,
             "documents_stats": serialized_doc_stats,
             "diagnostics": diagnostics,
+        }
+
+    @mcp.tool()
+    async def tombstone_document(
+        doc_key: str,
+        reason: str | None = None,
+        space: str | None = None,
+    ) -> dict[str, Any]:
+        """Soft-tombstone a document using strictly SELECT and UPDATE (zero DELETE).
+
+        Designed for least-privilege PostgreSQL roles without DELETE privilege. Marks
+        matching document chunks tombstoned so they are excluded from vector search,
+        mention expansion, and provenance, withdraws their chunk IDs from relation
+        sources, and refreshes entity and concept dormancy.
+        """
+        cleaned_key = (doc_key or "").strip()
+        if not cleaned_key:
+            raise ValueError("Parameter 'doc_key' must be a non-empty string.")
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        receipt = await rag.tombstone_document(
+            cleaned_key,
+            space=target_space,
+            reason=reason,
+        )
+        wm = await rag.watermark(space=target_space)
+        return {
+            "doc_key": cleaned_key,
+            "space": target_space,
+            "reason": reason,
+            "watermark": wm,
+            **receipt,
         }
 
     # ----------------------------------------------------------- concept tools
@@ -1180,12 +1241,13 @@ def create_mcp_server(
         name="emit_signal",
         description=(
             "Emit an additive real-valued signal (or set/retract a direct signal) on an "
-            "entity, concept, relation, or document so it ripples across connected memory "
-            "with continuous-time exponential decay."
+            "entity, concept, relation, document, or source (all chunks matching a doc_key, "
+            "source, or document title) so it ripples across connected memory with "
+            "continuous-time exponential decay."
         ),
     )
     async def emit_signal(
-        target_kind: Literal["entity", "concept", "relation", "document"],
+        target_kind: Literal["entity", "concept", "relation", "document", "source"],
         target_id: str,
         signal_name: str,
         delta: float,
@@ -1195,8 +1257,10 @@ def create_mcp_server(
         scope: Literal["space", "realm"] | None = None,
         space: str | None = None,
     ) -> dict[str, Any]:
-        """Emit an additive signal pulse on a memory entity, concept, relation, or document.
+        """Emit an additive signal pulse on a memory entity, concept, relation, document, or source.
 
+        When ``target_kind='source'``, ``target_id`` may be a ``doc_key``, ``source``, or
+        ``document`` title and the signal is emitted across every matching chunk.
         Requires ``RAG_ENABLE_SIGNALS=1`` (``RAGConfig(enable_signals=True)``) on the active realm.
         """
         from post_graph_rag.signals import build_rag_ripple_policy
@@ -1208,7 +1272,7 @@ def create_mcp_server(
                 kind=(
                     "concept"
                     if target_kind == "concept"
-                    else ("document" if target_kind == "document" else "entity")
+                    else ("document" if target_kind in ("document", "source") else "entity")
                 ),
                 scope=scope,
             )
@@ -1258,6 +1322,27 @@ def create_mcp_server(
                 propagate=propagate,
                 space=target_space,
             )
+        elif target_kind == "source":
+            receipts = await rag.emit_source_signal(
+                target_id,
+                signal_name,
+                delta,
+                policy=eff_policy,
+                half_life_seconds=half_life_seconds,
+                squash=squash,
+                propagate=propagate,
+                space=target_space,
+            )
+            serialized = [r.to_dict() for r in receipts]
+            return {
+                "target_kind": "source",
+                "target_id": target_id,
+                "signal_name": signal_name,
+                "space": target_space,
+                "chunks_updated": len(serialized),
+                "nodes_updated": sum(int(r.get("nodes_updated", 0)) for r in serialized),
+                "receipts": serialized,
+            }
         else:
             raise ValueError(f"Unsupported target_kind: {target_kind!r}")
         return receipt.to_dict()
@@ -1265,18 +1350,19 @@ def create_mcp_server(
     @mcp.tool(
         name="clear_signal",
         description=(
-            "Retract a direct signal on an entity, concept, relation, or document to 0.0 "
-            "and ripple the exact negative delta to cancel its remaining propagated influence."
+            "Retract a direct signal on an entity, concept, relation, document, or source "
+            "(all chunks matching a doc_key, source, or document title) to 0.0 and ripple "
+            "the exact negative delta to cancel its remaining propagated influence."
         ),
     )
     async def clear_signal(
-        target_kind: Literal["entity", "concept", "relation", "document"],
+        target_kind: Literal["entity", "concept", "relation", "document", "source"],
         target_id: str,
         signal_name: str,
         propagate: bool = True,
         space: str | None = None,
     ) -> dict[str, Any]:
-        """Retract a direct signal channel on a memory node or relation."""
+        """Retract a direct signal channel on a memory node, relation, document, or source."""
         rag = await mgr.get_rag()
         target_space = space or cfg.default_space
         if target_kind == "entity":
@@ -1295,6 +1381,20 @@ def create_mcp_server(
             receipt = await rag.clear_document_signal(
                 target_id, signal_name, propagate=propagate, space=target_space
             )
+        elif target_kind == "source":
+            receipts = await rag.clear_source_signal(
+                target_id, signal_name, propagate=propagate, space=target_space
+            )
+            serialized = [r.to_dict() for r in receipts]
+            return {
+                "target_kind": "source",
+                "target_id": target_id,
+                "signal_name": signal_name,
+                "space": target_space,
+                "chunks_updated": len(serialized),
+                "nodes_updated": sum(int(r.get("nodes_updated", 0)) for r in serialized),
+                "receipts": serialized,
+            }
         else:
             raise ValueError(f"Unsupported target_kind: {target_kind!r}")
         return receipt.to_dict()

@@ -136,8 +136,11 @@ class Triple(BaseModel):
     valid_from: Optional[str] = Field(
         default=None,
         description=(
-            "When the relation STARTED, only if the text states it. ISO-8601 or a bare "
-            "year ('1625', '1625-06'). Leave null when the text gives no start."
+            "When the relation or event STARTED, only if the text states an absolute "
+            "or relative time ('1625', '2023-05-07', 'yesterday', 'last week'). "
+            "Resolve relative time phrases against the document or conversation date "
+            "header rather than copying the header date verbatim. Leave null when the "
+            "text gives no start."
         ),
     )
     valid_to: Optional[str] = Field(
@@ -262,6 +265,55 @@ Your job is to analyze the user query and extract:
 2. low_level_keywords: Specific entities, proper nouns, technical terms, or concrete items.
 
 Return your response strictly adhering to the JSON schema.
+"""
+
+CONVERSATIONAL_PROMPT = """You are extracting a knowledge graph from a chat log
+between a user and an assistant (or between conversational participants).
+
+Extract ENTITIES and TRIPLES that capture concrete facts about the participants.
+
+The speaker is an entity. In a user/assistant chat, emit the user as the entity
+'User' (first-person pronouns such as I, me, my, mine refer to 'User'); in a
+named dialogue, resolve pronouns to the named speaker.
+
+KEEP as triples:
+- Possessions and their locations
+- Habits, routines, schedules, and times
+- Preferences, hobbies, and dislikes
+- Status, memberships, jobs, and tiers
+- Purchases and quantities
+- Events the speaker took part in, with WHEN they occurred
+- Plans, decisions, and changes of mind
+
+DATES ARE FACTS, NOT DECORATION.
+Each conversation begins with a date header such as '[Conversation on YYYY-MM-DD]'.
+Put the resolved ISO-8601 date (YYYY-MM-DD) or calendar year (YYYY) in valid_from
+on EVERY triple you extract from that conversation.
+
+RESOLVE RELATIVE TIME PHRASES EXPLICITLY.
+NEVER copy the conversation header date verbatim onto valid_from when the text
+describes an event that happened earlier or at a relative offset. Always compute
+the resolved date relative to the conversation date header:
+- 'yesterday' -> 1 day before the conversation date (YYYY-MM-DD).
+- 'last Saturday' (or any 'last <weekday>') -> the preceding occurrence of that
+  weekday before the conversation date (YYYY-MM-DD).
+- 'last week' / 'the week before' -> approximately 7 days before the conversation
+  date (YYYY-MM-DD), and note the relative phrase (e.g. 'the week before <date>')
+  in the triple description.
+- 'last year' -> the prior calendar year (YYYY).
+- Explicit calendar dates or months ('in March', 'on June 3') -> resolve against
+  the conversation date header and use the resolved ISO-8601 date.
+Only use the conversation header date itself as valid_from when the statement is
+about the present day or carries no relative offset.
+
+DO NOT extract:
+- Assistant suggestions the user did not adopt.
+- Generic advice or vague abstractions.
+
+Predicates should be specific and readable: 'keeps_in', 'wakes_up_at',
+'attended', 'purchased', 'has_status', 'prefers', 'lives_in', 'works_as'.
+
+Return strictly the required JSON structure.
 """
 
 
@@ -397,12 +449,22 @@ class GraphExtractor:
         if self.extract_validity:
             validity_guidance = (
                 "- valid_from / valid_to: fill these ONLY when the text states when the\n"
-                "  relation began or ended ('from 1625', 'until his death in 1673',\n"
-                "  'between 1628 and 1630'). Use ISO-8601 or a bare year.\n"
+                "  relation or event began or ended ('from 1625', 'until his death in 1673',\n"
+                "  'between 1628 and 1630', or an explicit relative time phrase anchored to a\n"
+                "  document or conversation date header). Use ISO-8601 (YYYY-MM-DD) or a\n"
+                "  bare year (YYYY).\n"
+                "  When the text contains a relative time phrase ('yesterday', 'last Saturday',\n"
+                "  'last week', 'the week before', 'last year') alongside a document or\n"
+                "  conversation date header, ALWAYS resolve it relative to that header date\n"
+                "  rather than copying the conversation or document date verbatim onto\n"
+                "  valid_from (for example: 'yesterday' -> 1 day before the header date;\n"
+                "  'last Saturday' -> the preceding Saturday before the header date;\n"
+                "  'last week' / 'the week before' -> ~7 days before the header date, noting\n"
+                "  the relative phrase in description; 'last year' -> prior calendar year).\n"
                 "  Leave BOTH null when the text gives no period. Never guess, never infer\n"
                 "  a date from context, and never use the document's own date as a default.\n"
                 "  A relation with no stated period is treated as always valid, which is the\n"
-                "  correct reading — do not invent one to fill the field."
+                "  correct reading; do not invent one to fill the field."
             )
         else:
             validity_guidance = "- Do not populate valid_from or valid_to."

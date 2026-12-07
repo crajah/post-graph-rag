@@ -54,7 +54,7 @@ Extract ENTITIES (always preserving the exact speaker names, e.g. 'Caroline', 'M
 
 RULES:
 1. NEVER mix up who did what. Every action, hobby, event, or plan must attach to the exact speaker who stated it.
-2. DATES ARE MANDATORY. Every conversation begins with '[Conversation on <date>]'. Put the resolved ISO date (YYYY-MM-DD) in `valid_from` on every triple. Resolve relative time phrases like 'yesterday' or 'last Saturday' against the conversation date.
+2. DATES ARE MANDATORY. Every conversation begins with '[Conversation on <date>]'. Put the resolved ISO date (YYYY-MM-DD) in `valid_from` on every triple. NEVER copy the conversation date onto an event that happened earlier: resolve relative time phrases explicitly (for example, 'yesterday' -> 1 day before the conversation date; 'last week' -> ~7 days before the conversation date and note 'the week before <date>' in the description; 'last year' -> prior calendar year).
 3. Keep predicates crisp and readable: 'attended', 'painted', 'researched', 'ran', 'plans_to', 'is_identity', 'has_children', 'visited', 'likes', 'moved_from'.
 
 Return strictly the required JSON structure."""
@@ -377,8 +377,9 @@ async def run_locomo_eval(max_sessions: int = 4, per_cat: int = 5) -> Dict[str, 
         await rag.close()
 
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-    json_path = REPORTS_DIR / "signals_locomo_qwen3_8b.json"
-    md_path = REPORTS_DIR / "signals_locomo_qwen3_8b.md"
+    suffix = f"_s{max_sessions}" if max_sessions != 4 else ""
+    json_path = REPORTS_DIR / f"signals_locomo{suffix}_qwen3_8b.json"
+    md_path = REPORTS_DIR / f"signals_locomo{suffix}_qwen3_8b.md"
     json_path.write_text(json.dumps(out, indent=2), encoding="utf-8")
 
     s = out["summary"]
@@ -419,4 +420,5 @@ async def run_locomo_eval(max_sessions: int = 4, per_cat: int = 5) -> Dict[str, 
 
 if __name__ == "__main__":
     per_cat = int(sys.argv[1]) if len(sys.argv) > 1 else 5
-    asyncio.run(run_locomo_eval(max_sessions=4, per_cat=per_cat))
+    max_sess = int(sys.argv[2]) if len(sys.argv) > 2 else 4
+    asyncio.run(run_locomo_eval(max_sessions=max_sess, per_cat=per_cat))

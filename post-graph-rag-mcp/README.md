@@ -168,19 +168,20 @@ Each realm records its `(embedding_model, embedding_dim)` fingerprint in Postgre
 
 ## Complete MCP Surface
 
-### 21 Tools
+### 22 Tools
 
-**Core Bi-Temporal Memory (7):**
+**Core Bi-Temporal Memory (8):**
 
 | Tool | Purpose |
 | :--- | :--- |
 | `remember` | Persist a decision, convention, or fact as an auditable passage + graph triples. Supports `functional=True` per triple, `supersedes_edge_ids` for explicit retraction, and returns `superseded_relations` plus `active_relations_on_subjects` so the IDE model catches synonym drift in zero extra LLM calls. |
-| `recall` | Hybrid current-truth retrieval fusing recursive CTE graph walks, `pgvector` HNSW on chunks and relation edges, and PostgreSQL `tsvector` GIN search via Reciprocal Rank Fusion (RRF). Superseded and negated assertions are excluded automatically. Supports opt-in signal modulation and `min_signal` filtering. |
-| `recall_as_of` | Bi-temporal time-travel & audit query along **valid time** (`as_of="2023-06-15"`, what held in the world on that date) and/or **belief time** (`as_believed_at="2026-11-01T12:00:00Z"`, what this store knew before a later restatement arrived). |
+| `recall` | Hybrid current-truth retrieval fusing recursive CTE graph walks, `pgvector` HNSW on chunks and relation edges, and PostgreSQL `tsvector` GIN search via Reciprocal Rank Fusion (RRF). Superseded and negated assertions are excluded automatically. Returns `distance` and `similarity` scores on chunks and entities, supports `include_provenance=True` for batched `source_doc_keys` on entities and relationships, and supports opt-in signal modulation and `min_signal` filtering. |
+| `recall_as_of` | Bi-temporal time-travel & audit query along **valid time** (`as_of="2023-06-15"`, what held in the world on that date) and/or **belief time** (`as_believed_at="2026-11-01T12:00:00Z"`, what this store knew before a later restatement arrived). Surfaces `distance` and `similarity` scores and supports `include_provenance=True` for batched `source_doc_keys`. |
 | `trace_history` | Bidirectional (`direction="both"`) lineage query returning `current_relations` and `superseded_relations` in chronological order: answers both *"What auth provider does AuthService use now vs before?"* and *"Where was Clerk used?"* |
 | `ingest_documents` | Idempotent Markdown / ADR directory sync (`order_by="filename" \| "mtime" \| "git_first_commit"`), sandboxed to `MCP_ALLOWED_ROOTS`, skipping unchanged files in `O(1)` via content hash. |
 | `changes_since` | Database-clock watermark delta feed (`CorpusDelta`) showing entities, relations, and documents added or superseded since a prior watermark without client clock skew. |
 | `configure_memory_rules` | Inspect or extend active `functional_predicates` and `exclusive_predicate_groups` (`engineering` or `general_memory` presets), and inspect graph coverage, dark entities, and document stats. |
+| `tombstone_document` | Soft-tombstone a document by `doc_key` (with optional `reason` and `space`) using strictly `SELECT` and `UPDATE` (zero `DELETE`) for least-privilege PostgreSQL roles; excludes chunks from retrieval and provenance, withdraws relation sources, and refreshes entity and concept dormancy. |
 
 **Semantic Concept Overlay (6):** `seed_concepts`, `ground_to_concept`, `build_concepts`, `list_concepts`, `inspect_concept`, `get_concept_hierarchy`.
 
@@ -190,8 +191,8 @@ Each realm records its `(embedding_model, embedding_dim)` fingerprint in Postgre
 
 | Tool | Purpose |
 | :--- | :--- |
-| `emit_signal` | Emit an additive decayed signal pulse on an `entity`, `concept`, `relation`, or `document` (rippling across active relations, concepts, or `doc_mentions` when `propagate=True`). |
-| `clear_signal` | Retract a direct signal back to `0.0` and ripple the exact negative delta to cancel remaining propagated influence. |
+| `emit_signal` | Emit an additive decayed signal pulse on an `entity`, `concept`, `relation`, `document`, or `source` (every chunk matching a `doc_key`, `source`, or `document` title), rippling across active relations, concepts, or `doc_mentions` when `propagate=True`. |
+| `clear_signal` | Retract a direct signal on an `entity`, `concept`, `relation`, `document`, or `source` back to `0.0` and ripple the exact negative delta to cancel remaining propagated influence. |
 | `get_top_by_signal` | Rank `entity`, `concept`, `relation`, or `document` items in PostgreSQL by exact continuous-time decayed signal value. |
 | `infer_signals` | Cold-start signal inference for unlabeled entities (single or all channels) or unconnected entity pairs from graph neighborhood evidence. |
 
@@ -247,6 +248,7 @@ Reverting a prior decision (`Clerk -> BetterAuth -> Clerk`) or flipping polarity
 | `RAG_USE_SIGNALS_IN_RETRIEVAL` | `0` | Set `1` to modulate and filter entities, relations, concepts, and document chunks during retrieval. |
 | `RAG_RETRIEVAL_MIN_SIGNAL` | *(unset)* | Optional floor in `[-1, 1]` to filter out stale or low-trust items during retrieval. |
 | `RAG_AUTO_REINFORCE_SALIENCE` | `0` | Set `1` to automatically reinforce `salience` on retrieved entities. |
+| `RAG_INCLUDE_PROVENANCE` | `0` | Set `1` to attach batched `source_doc_keys` provenance to returned entities and relationships on `recall` and `recall_as_of` by default (can be overridden per call via `include_provenance`). |
 
 ### CLI Commands
 

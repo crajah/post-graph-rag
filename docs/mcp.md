@@ -57,7 +57,7 @@ claude mcp add post-graph-rag \
 claude mcp add --transport http post-graph-rag http://localhost:8080/mcp
 ```
 
-Verify inside Claude Code with `/mcp` — you should see `post-graph-rag` connected with 7 tools.
+Verify inside Claude Code with `/mcp`: you should see `post-graph-rag` connected with 22 tools.
 
 ---
 
@@ -233,7 +233,7 @@ POSTGRES_URI="postgresql://localhost:5432/postgres" \
 
 ## 3. Using the MCP: Real Session Walkthrough
 
-Once connected, your assistant has **7 tools**, **3 resources**, and **3 prompts**. You talk to it in plain English — the assistant chooses the right tool automatically.
+Once connected, your assistant has **22 tools**, **6 resources**, and **3 prompts**. You talk to it in plain English, and the assistant chooses the right tool automatically.
 
 ### Step 1 — Record an architectural decision (`remember`)
 
@@ -298,19 +298,20 @@ The assistant calls `ingest_documents(path="./docs/adr", order_by="filename")`.
 
 ## 4. Complete MCP Surface Reference
 
-### 21 Tools
+### 22 Tools
 
-**Core Bi-Temporal Memory (7):**
+**Core Bi-Temporal Memory (8):**
 
 | Tool | Purpose |
 | :--- | :--- |
 | `remember` | Persist a decision, convention, or fact as an auditable passage + graph triples. Supports `functional=True`, `supersedes_edge_ids`, and returns `superseded_relations` + `active_relations_on_subjects`. |
-| `recall` | Hybrid current-truth retrieval fusing graph walks, `pgvector` HNSW (chunks & relations), and `tsvector` GIN search via RRF. Excludes superseded and negated assertions automatically, with opt-in signal modulation and `min_signal` filtering. |
-| `recall_as_of` | Bi-temporal audit query by valid time (`as_of`) and/or belief time (`as_believed_at`). |
+| `recall` | Hybrid current-truth retrieval fusing graph walks, `pgvector` HNSW (chunks & relations), and `tsvector` GIN search via RRF. Excludes superseded and negated assertions automatically, surfaces `distance` and `similarity` scores on chunks and entities, supports `include_provenance=True` for batched `source_doc_keys`, and supports opt-in signal modulation and `min_signal` filtering. |
+| `recall_as_of` | Bi-temporal audit query by valid time (`as_of`) and/or belief time (`as_believed_at`), surfacing `distance` and `similarity` scores and supporting `include_provenance=True` for batched `source_doc_keys`. |
 | `trace_history` | Bidirectional (`direction="both"`) lineage query returning `current_relations` and `superseded_relations` chronologically. |
 | `ingest_documents` | Idempotent Markdown/ADR directory sync (`order_by="filename" \| "mtime" \| "git_first_commit"`), sandboxed to `MCP_ALLOWED_ROOTS`. |
 | `changes_since` | Database-clock watermark delta feed (`CorpusDelta`) of new and superseded facts. |
 | `configure_memory_rules` | Inspect or extend `functional_predicates` and `exclusive_predicate_groups`, or inspect coverage, dark entities, and document stats. |
+| `tombstone_document` | Soft-tombstone a document by `doc_key` (with optional `reason` and `space`) using strictly `SELECT` and `UPDATE` (zero `DELETE`) for least-privilege PostgreSQL roles; excludes chunks from retrieval and provenance, withdraws relation sources, and refreshes entity and concept dormancy. |
 
 **Semantic Concept Overlay (6):** `seed_concepts`, `ground_to_concept`, `build_concepts`, `list_concepts`, `inspect_concept`, `get_concept_hierarchy`.
 
@@ -320,8 +321,8 @@ The assistant calls `ingest_documents(path="./docs/adr", order_by="filename")`.
 
 | Tool | Purpose |
 | :--- | :--- |
-| `emit_signal` | Emit an additive decayed signal pulse on an `entity`, `concept`, `relation`, or `document` (rippling across active relations, concepts, or `doc_mentions`). |
-| `clear_signal` | Retract a direct signal to `0.0` and ripple the exact negative delta to cancel remaining propagated influence. |
+| `emit_signal` | Emit an additive decayed signal pulse on an `entity`, `concept`, `relation`, `document`, or `source` (every chunk matching a `doc_key`, `source`, or `document` title), rippling across active relations, concepts, or `doc_mentions`. |
+| `clear_signal` | Retract a direct signal on an `entity`, `concept`, `relation`, `document`, or `source` to `0.0` and ripple the exact negative delta to cancel remaining propagated influence. |
 | `get_top_by_signal` | Rank `entity`, `concept`, `relation`, or `document` items by exact continuous-time decayed signal value. |
 | `infer_signals` | Infer soft signals for unlabeled entities or unconnected entity pairs from graph neighborhood evidence. |
 
@@ -380,6 +381,7 @@ By default, `RAG_REALM` is automatically derived from the git repository root (`
 | `RAG_USE_SIGNALS_IN_RETRIEVAL` | `0` | Set `1` to modulate and filter entities, relations, concepts, and document chunks during retrieval. |
 | `RAG_RETRIEVAL_MIN_SIGNAL` | *(unset)* | Optional floor in `[-1, 1]` to filter out stale or low-trust items during retrieval. |
 | `RAG_AUTO_REINFORCE_SALIENCE` | `0` | Set `1` to automatically reinforce `salience` on retrieved entities. |
+| `RAG_INCLUDE_PROVENANCE` | `0` | Set `1` to attach batched `source_doc_keys` provenance to returned entities and relationships on `recall` and `recall_as_of` by default (overridable per call via `include_provenance`). |
 
 ---
 
