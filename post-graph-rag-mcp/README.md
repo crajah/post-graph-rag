@@ -168,23 +168,41 @@ Each realm records its `(embedding_model, embedding_dim)` fingerprint in Postgre
 
 ## Complete MCP Surface
 
-### 7 Tools
+### 21 Tools
+
+**Core Bi-Temporal Memory (7):**
 
 | Tool | Purpose |
 | :--- | :--- |
 | `remember` | Persist a decision, convention, or fact as an auditable passage + graph triples. Supports `functional=True` per triple, `supersedes_edge_ids` for explicit retraction, and returns `superseded_relations` plus `active_relations_on_subjects` so the IDE model catches synonym drift in zero extra LLM calls. |
-| `recall` | Hybrid current-truth retrieval fusing recursive CTE graph walks, `pgvector` HNSW on chunks and relation edges, and PostgreSQL `tsvector` GIN search via Reciprocal Rank Fusion (RRF). Superseded and negated assertions are excluded automatically. |
-| `recall_as_of` | Bi-temporal time-travel & audit query along **valid time** (`as_of="2023-06-15"` — what held in the world on that date) and/or **belief time** (`as_believed_at="2026-11-01T12:00:00Z"` — what this store knew before a later restatement arrived). |
-| `trace_history` | Bidirectional (`direction="both"`) lineage query returning `current_relations` and `superseded_relations` in chronological order — answers both *"What auth provider does AuthService use now vs before?"* and *"Where was Clerk used?"* |
+| `recall` | Hybrid current-truth retrieval fusing recursive CTE graph walks, `pgvector` HNSW on chunks and relation edges, and PostgreSQL `tsvector` GIN search via Reciprocal Rank Fusion (RRF). Superseded and negated assertions are excluded automatically. Supports opt-in signal modulation and `min_signal` filtering. |
+| `recall_as_of` | Bi-temporal time-travel & audit query along **valid time** (`as_of="2023-06-15"`, what held in the world on that date) and/or **belief time** (`as_believed_at="2026-11-01T12:00:00Z"`, what this store knew before a later restatement arrived). |
+| `trace_history` | Bidirectional (`direction="both"`) lineage query returning `current_relations` and `superseded_relations` in chronological order: answers both *"What auth provider does AuthService use now vs before?"* and *"Where was Clerk used?"* |
 | `ingest_documents` | Idempotent Markdown / ADR directory sync (`order_by="filename" \| "mtime" \| "git_first_commit"`), sandboxed to `MCP_ALLOWED_ROOTS`, skipping unchanged files in `O(1)` via content hash. |
 | `changes_since` | Database-clock watermark delta feed (`CorpusDelta`) showing entities, relations, and documents added or superseded since a prior watermark without client clock skew. |
 | `configure_memory_rules` | Inspect or extend active `functional_predicates` and `exclusive_predicate_groups` (`engineering` or `general_memory` presets), and inspect graph coverage, dark entities, and document stats. |
 
-### 3 Resources
+**Semantic Concept Overlay (6):** `seed_concepts`, `ground_to_concept`, `build_concepts`, `list_concepts`, `inspect_concept`, `get_concept_hierarchy`.
 
-- `memory://status` — Active `realm`, `space`, embedding backend & dimension, document/entity counts, and current database watermark.
-- `memory://rules` — Active preset, `functional_predicates`, `exclusive_predicate_groups`, `predicate_aliases`, and `predicate_vocabulary`.
-- `memory://communities` — Hierarchical Leiden community summary tree (`get_community_tree()`).
+**Ontology Governance & Auditing (4):** `get_ontology`, `discover_ontology`, `apply_ontology`, `audit_ontology`.
+
+**Opt-In Signals (4, requires `RAG_ENABLE_SIGNALS=1`):**
+
+| Tool | Purpose |
+| :--- | :--- |
+| `emit_signal` | Emit an additive decayed signal pulse on an `entity`, `concept`, `relation`, or `document` (rippling across active relations, concepts, or `doc_mentions` when `propagate=True`). |
+| `clear_signal` | Retract a direct signal back to `0.0` and ripple the exact negative delta to cancel remaining propagated influence. |
+| `get_top_by_signal` | Rank `entity`, `concept`, `relation`, or `document` items in PostgreSQL by exact continuous-time decayed signal value. |
+| `infer_signals` | Cold-start signal inference for unlabeled entities (single or all channels) or unconnected entity pairs from graph neighborhood evidence. |
+
+### 6 Resources
+
+- `memory://status`: Active `realm`, `space`, embedding backend & dimension, document/entity counts, and current database watermark.
+- `memory://rules`: Active preset, `functional_predicates`, `exclusive_predicate_groups`, `predicate_aliases`, and `predicate_vocabulary`.
+- `memory://communities`: Hierarchical Leiden community summary tree (`get_community_tree()`).
+- `memory://concepts`: Active concept taxonomy, grounding counts, and concept telemetry.
+- `memory://ontology`: Persisted `OntologySpec` rules, predicate signatures, and audit metadata.
+- `memory://signals`: Signals status (`enable_signals`, `signal_scope`), registered channel specs (`trust`, `salience`, `relevance`, plus custom specs), and retrieval signal config.
 
 ### 3 Prompts
 
@@ -224,6 +242,11 @@ Reverting a prior decision (`Clerk -> BetterAuth -> Clerk`) or flipping polarity
 | `OPENAI_API_BASE` | `http://localhost:4000/v1` | OpenAI-compatible router endpoint (`LiteLLM`, `OpenRouter`, `vLLM`, `Ollama`). |
 | `MCP_TRANSPORT` | `stdio` | `stdio` or `streamable-http`. |
 | `MCP_HOST` / `MCP_PORT` | `127.0.0.1` / `8080` | Bind address and port when running `streamable-http`. |
+| `RAG_ENABLE_SIGNALS` | `0` | Set `1` to enable the opt-in Signals layer (`trust`, `salience`, `relevance`, custom channels). |
+| `RAG_SIGNAL_SCOPE` | `space` | Signal ripple boundary (`space` or `realm`). |
+| `RAG_USE_SIGNALS_IN_RETRIEVAL` | `0` | Set `1` to modulate and filter entities, relations, concepts, and document chunks during retrieval. |
+| `RAG_RETRIEVAL_MIN_SIGNAL` | *(unset)* | Optional floor in `[-1, 1]` to filter out stale or low-trust items during retrieval. |
+| `RAG_AUTO_REINFORCE_SALIENCE` | `0` | Set `1` to automatically reinforce `salience` on retrieved entities. |
 
 ### CLI Commands
 

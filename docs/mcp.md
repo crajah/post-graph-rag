@@ -298,23 +298,41 @@ The assistant calls `ingest_documents(path="./docs/adr", order_by="filename")`.
 
 ## 4. Complete MCP Surface Reference
 
-### 7 Tools
+### 21 Tools
+
+**Core Bi-Temporal Memory (7):**
 
 | Tool | Purpose |
 | :--- | :--- |
 | `remember` | Persist a decision, convention, or fact as an auditable passage + graph triples. Supports `functional=True`, `supersedes_edge_ids`, and returns `superseded_relations` + `active_relations_on_subjects`. |
-| `recall` | Hybrid current-truth retrieval fusing graph walks, `pgvector` HNSW (chunks & relations), and `tsvector` GIN search via RRF. Excludes superseded and negated assertions automatically. |
+| `recall` | Hybrid current-truth retrieval fusing graph walks, `pgvector` HNSW (chunks & relations), and `tsvector` GIN search via RRF. Excludes superseded and negated assertions automatically, with opt-in signal modulation and `min_signal` filtering. |
 | `recall_as_of` | Bi-temporal audit query by valid time (`as_of`) and/or belief time (`as_believed_at`). |
 | `trace_history` | Bidirectional (`direction="both"`) lineage query returning `current_relations` and `superseded_relations` chronologically. |
 | `ingest_documents` | Idempotent Markdown/ADR directory sync (`order_by="filename" \| "mtime" \| "git_first_commit"`), sandboxed to `MCP_ALLOWED_ROOTS`. |
 | `changes_since` | Database-clock watermark delta feed (`CorpusDelta`) of new and superseded facts. |
 | `configure_memory_rules` | Inspect or extend `functional_predicates` and `exclusive_predicate_groups`, or inspect coverage, dark entities, and document stats. |
 
-### 3 Resources
+**Semantic Concept Overlay (6):** `seed_concepts`, `ground_to_concept`, `build_concepts`, `list_concepts`, `inspect_concept`, `get_concept_hierarchy`.
 
-- `memory://status` — Active `realm`, `space`, embedding backend & dimension, document/entity counts, and database watermark.
-- `memory://rules` — Active preset, `functional_predicates`, `exclusive_predicate_groups`, `predicate_aliases`, and `predicate_vocabulary`.
-- `memory://communities` — Hierarchical Leiden community summary tree (`get_community_tree()`).
+**Ontology Governance & Auditing (4):** `get_ontology`, `discover_ontology`, `apply_ontology`, `audit_ontology`.
+
+**Opt-In Signals (4, requires `RAG_ENABLE_SIGNALS=1`):**
+
+| Tool | Purpose |
+| :--- | :--- |
+| `emit_signal` | Emit an additive decayed signal pulse on an `entity`, `concept`, `relation`, or `document` (rippling across active relations, concepts, or `doc_mentions`). |
+| `clear_signal` | Retract a direct signal to `0.0` and ripple the exact negative delta to cancel remaining propagated influence. |
+| `get_top_by_signal` | Rank `entity`, `concept`, `relation`, or `document` items by exact continuous-time decayed signal value. |
+| `infer_signals` | Infer soft signals for unlabeled entities or unconnected entity pairs from graph neighborhood evidence. |
+
+### 6 Resources
+
+- `memory://status`: Active `realm`, `space`, embedding backend & dimension, document/entity counts, and database watermark.
+- `memory://rules`: Active preset, `functional_predicates`, `exclusive_predicate_groups`, `predicate_aliases`, and `predicate_vocabulary`.
+- `memory://communities`: Hierarchical Leiden community summary tree (`get_community_tree()`).
+- `memory://concepts`: Active concept taxonomy, grounding counts, and concept telemetry.
+- `memory://ontology`: Persisted `OntologySpec` rules, predicate signatures, and audit metadata.
+- `memory://signals`: Signals status, registered channel specs (`trust`, `salience`, `relevance`, plus custom specs), and retrieval signal settings.
 
 ### 3 Prompts
 

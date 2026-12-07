@@ -800,6 +800,28 @@ Everything above covers the core graph, temporal model, and retrieval evaluation
 
 ---
 
+## Semantic concepts, ontology governance, and signals (`1.23` to `1.26`)
+
+Between `1.23.0` and `1.26.0`, three strictly opt-in layers landed above the bi-temporal graph while preserving 100% backward compatibility when disabled:
+
+- **Semantic Concept Overlay (`1.23.0`):** Acyclic concept DAGs (`is_a`, `part_of`), lateral associations (`contrasts_with`, `depends_on`, `relates_to`, `disjoint_with`), deterministic concept telemetry, and corpus-grounded dossiers (`seed_concepts`, `build_concepts`, `QueryParam(use_concepts=True)`). Historical `as_of` / `as_believed_at` queries automatically suppress pre-synthesized current-state dossiers so future summaries never leak into point-in-time audits.
+- **Automatic Ontology Discovery & Auditing (`1.24.0`):** Hybrid graph-statistics + LLM discovery (`discover_ontology`, `apply_ontology`, `audit_ontology`) persisted in PostgreSQL (`ontology_specs`), proposing `functional_predicates`, `predicate_aliases`, `exclusive_predicate_groups`, domain/range `predicate_signatures`, and `ConceptSlot` schemas with dry-run supersession previews.
+- **Opt-In Signals Layer (`1.25.0` to `1.26.0`):** Continuous-time, exponentially decaying bounded signals (`[-1, 1]`) built on `post-graph>=1.19.0`. Ships built-in `trust` (90d), `salience` (14d), and `relevance` (30d) channels plus custom `SignalSpec` channels, bi-temporal/dormant-safe ripple propagation (never crossing expired or superseded edges, inverting sign across `negated=True` when permitted, and supporting `exclude_entity_ids`, `relation_types`, and `min_edge_weight` hub/edge filters), cold-start neighborhood inference (`infer_entity_signal`, `infer_relation_signal`), source-level document signals (`emit_source_signal`, `clear_source_signal`, `doc_mentions` ripple), and full-stack retrieval reranking plus `min_signal` hard filtering across entities, relations, concepts, and raw document chunks.
+
+Paired local evaluations on Ollama (`qwen3:8b` + `nomic-embed-text`, `$0.00` API cost, identical graph per instance) showed two concrete findings:
+
+| Evaluation (local `qwen3:8b`, paired) | Baseline (`enable_signals=False`) | Signals (`v1.25.0` / `v1.26.0`) |
+| :--- | :--- | :--- |
+| Zero-signal neutrality (4 Wikipedia queries) | reference | **100%** entity & relation order match |
+| Ripple safety, retraction, continuous decay | N/A | **`0.0`** expired-edge & space leak, **`0.0`** clear residual, **`0.000000`** decay error |
+| Boeing 10-K stale chunk suppression (`FY2006` vs `FY2024`) | `1.0` stale chunk / query (`legacy_2006=True`) | **`0.0`** stale chunks (`legacy_2006=False`), FY2024 top-10 relations `+50%` |
+| LongMemEval `knowledge-update` (8 instances, relation-only `v1.25.0`) | `6/8` (`75.0%`) | **`7/8` (`87.5%`, `+12.5 pts`, `+1/-0`)** with `min_signal=-0.2` |
+| LongMemEval `knowledge-update` (4 hard instances, relation + chunk `v1.26.0`) | `2/4` (`50.0%`) | **`4/4` (`100.0%`, `+50.0 pts`, `+2/-0`)** with `emit_source_signal` + `min_signal=-0.2` |
+
+The empirical lesson matches our earlier temporal-rendering finding: on smaller readers, **hard filtering (`min_signal`) across both relations and raw document chunks** matters far more than soft reranking alone, because leaving contradicted older passages in the prompt still distracts the answering model.
+
+---
+
 ## Limitations
 
 **Community hierarchy quality is unevaluated.** Multi-level communities exist as of 1.10.0 (opt-in), resolving the long-standing single-level limitation structurally — but whether hierarchical reports *answer better* than the flat layer has not yet been measured, which is why `community_levels` still defaults to 1. The paired evaluation gate is on the roadmap.

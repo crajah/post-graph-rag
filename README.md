@@ -957,6 +957,45 @@ rag = GraphRAG(config, on_usage=on_usage, on_wire_bytes=on_wire)
 - **Bi-temporal safety:** Opt-in at query time via `QueryParam(use_concepts=True)` or `RAGConfig(use_concepts=True)`. On `as_of` / `as_believed_at` queries, pre-synthesized current-state dossiers are automatically suppressed so future facts never leak into historical audits; concepts act purely as a semantic bridge whose traversed evidence passes through `_valid_at` / `_known_at` filters.
 - **Automatic Ontology Discovery & Auditing (`discover_ontology`, `apply_ontology`, `audit_ontology`):** Hybrid graph-statistics + LLM discovery across predicate rules (`functional_predicates`, `predicate_aliases`, `exclusive_predicate_groups`, domain/range `predicate_signatures`), taxonomy evolution (concept merges, splits, `disjoint_with`), and expected `ConceptSlot` schemas. Persisted in PostgreSQL via `post-graph` (`ontology_specs`) and auto-loaded on `initialize()`; defaults to two-step read-only proposals (`auto_apply="none" | "safe" | "all"`) and forward-only promotion (`reconcile_existing=False`) with dry-run supersession impact previews. `audit_ontology()` reports slot gaps, signature violations, disjointness violations, coverage scores, and LLM remediation questions.
 
+### Opt-In Signals Layer (`1.25.0` to `1.26.0`)
+
+Built on `post-graph>=1.19.0`, the Signals layer adds continuous-time, exponentially decaying, bounded (`[-1, 1]` via `tanh` / `softsign` / `clamp`) numeric signals across entities, relations, concepts, and document chunks. All flags default to `False` (`RAG_ENABLE_SIGNALS=0`), so existing deployments see zero schema changes and identical retrieval unless opted in.
+
+- **Built-in & custom channels:** Ships three overridable channels (`trust` with 90-day half-life, `salience` with 14-day half-life, `relevance` with 30-day half-life) plus arbitrary user-defined channels (`SignalSpec`, persisted via `save_signal_spec` / `get_signal_spec`).
+- **Bi-temporal & hub-safe ripple propagation:** Emitting on an entity, concept, relation, or document ripples across active edges only (automatically skipping expired `t_expired`, superseded `superseded_by`, and dormant `dormant_since` edges; flipping sign across `negated=True` when `allow_sign_inversion=True`; and honoring `signal_scope="space"` isolation). `build_rag_ripple_policy()` supports opt-in `exclude_entity_ids` (to stop cross-cluster bleed across high-degree bridge hubs), `relation_types`, `exclude_relation_types`, and `min_edge_weight`.
+- **Full-stack retrieval modulation & hard filtering (`1.26.0`):** `QueryParam(signal_channel=..., signal_weight=..., min_signal=..., include_signals_in_context=True)` modulates and filters **entities, relations, concepts, and raw document chunks** together, strictly neutral (`1.0x`) when items carry no signal. `emit_source_signal()` / `clear_source_signal()` signal all chunks of a `doc_key` / `source` / `document` in one call, and `emit_document_signal(..., propagate=True)` ripples onto mentioned entities via `doc_mentions`.
+- **Cold-start inference & auto-salience:** `infer_entity_signal()`, `infer_entity_signals()`, `infer_relation_signal()`, and `infer_relations_for_entity()` infer soft signals for unlabeled nodes/pairs from neighborhood evidence; `auto_reinforce_salience=True` automatically strengthens retrieved entities on access.
+- **Verified locally on Ollama (`qwen3:8b` + `nomic-embed-text`, `$0.00` API cost):** 100% zero-signal rank neutrality; `0.0` leakage across expired edges and spaces; exact half-life decay (`max_err=0.000000`); stale FY2006 chunks eliminated (`1.0 -> 0.0`) on multi-year Boeing 10-K filings; and paired LongMemEval `knowledge-update` accuracy lifted from **50.0% (2/4)** baseline / relation-only to **100.0% (4/4, +50 pts)** when filtering both relations and document chunks with `min_signal=-0.2` (see [evaluation/README.md](evaluation/README.md)).
+
+```python
+from post_graph_rag import GraphRAG, QueryParam, RAGConfig, build_rag_ripple_policy
+
+cfg = RAGConfig(
+    enable_signals=True,
+    signal_scope="space",
+    use_signals_in_retrieval=True,
+    retrieval_signal_channel="trust",
+    retrieval_signal_weight=0.65,
+    retrieval_min_signal=-0.2,
+    include_signals_in_context=True,
+)
+rag = GraphRAG(cfg)
+await rag.initialize()
+
+# Demote all chunks of a stale source document and ripple to mentioned entities
+await rag.emit_source_signal("01_Boeing_10K_FY2006.txt", "trust", -1.0, propagate=True)
+await rag.emit_source_signal("05_Boeing_10K_FY2024.txt", "trust", +1.0)
+
+# Hub-safe entity ripple excluding a shared mega-hub
+policy = build_rag_ripple_policy(
+    kind="entity", max_hops=2, exclude_entity_ids=[boeing_hub_id], min_edge_weight=0.5
+)
+await rag.emit_entity_signal("737-9", "trust", +1.0, policy=policy, propagate=True)
+
+# Retrieval automatically filters stale chunks/relations below min_signal=-0.2
+res = await rag.query("What are Boeing's current operational risks?", QueryParam(mode="mix"))
+```
+
 ---
 
 ## 🗄️ PostgreSQL Database Schema
@@ -965,19 +1004,22 @@ rag = GraphRAG(config, on_usage=on_usage, on_wire_bytes=on_wire)
 
 | Table Name | Type | Key Columns | Description |
 | :--- | :--- | :--- | :--- |
-| `documents` | Vertex Table | `id`, `payload`, `embedding` (`vector`) | Stores raw text chunks and `DocumentMetadata` payloads |
-| `entities` | Vertex Table | `id`, `payload`, `embedding` (`vector`) | Canonical entity nodes (`name`, `type`, `description`, `aliases`) |
-| `communities` | Vertex Table | `id`, `payload`, `embedding` (`vector`) | Leiden community summary reports with promoted `level` |
-| `concepts` | Vertex Table | `id`, `payload`, `embedding` (`vector`) | Semantic concept overlay nodes with promoted `depth`, `origin`, `kind`, `dirty` |
+| `documents` | Vertex Table | `id`, `payload`, `embedding` (`vector`), `signals`* | Stores raw text chunks and `DocumentMetadata` payloads |
+| `entities` | Vertex Table | `id`, `payload`, `embedding` (`vector`), `signals`* | Canonical entity nodes (`name`, `type`, `description`, `aliases`) |
+| `communities` | Vertex Table | `id`, `payload`, `embedding` (`vector`), `signals`* | Leiden community summary reports with promoted `level` |
+| `concepts` | Vertex Table | `id`, `payload`, `embedding` (`vector`), `signals`* | Semantic concept overlay nodes with promoted `depth`, `origin`, `kind`, `dirty` |
 | `ontology_specs` | Vertex Table | `id`, `payload` | Versioned promoted ontology rules, predicate signatures, and audit history |
+| `signal_specs`* | Registry Table | `name`, `spec` (`jsonb`) | Persisted custom `SignalSpec` channel definitions (`enable_signals=True`) |
 | `realm_metadata` | Vertex Table | `id`, `payload` | Realm-level metadata including `(embedding_model, embedding_dim)` fingerprint |
-| `relations` | Edge Table | `from_id`, `to_id`, `relation_type`, `payload`, `embedding` | Directed entity-to-entity triples with bi-temporal & supersession stamps |
-| `doc_mentions` | Edge Table | `from_id`, `to_id`, `relation_type` | Directed edges connecting document chunks to mentioned entities |
+| `relations` | Edge Table | `from_id`, `to_id`, `relation_type`, `payload`, `embedding`, `signals`* | Directed entity-to-entity triples with bi-temporal & supersession stamps |
+| `doc_mentions` | Edge Table | `from_id`, `to_id`, `relation_type` | Directed edges connecting document chunks to mentioned entities (also traversed by `kind="document"` ripples) |
 | `community_members` / `community_children` | Edge Tables | `from_id`, `to_id`, `relation_type` | Links entities to leaf communities and child communities to parent themes |
-| `concept_hierarchy` / `concept_associations` | Edge Tables | `from_id`, `to_id`, `relation_type` | Acyclic concept DAG (`is_a`, `part_of`) and lateral semantic links (`contrasts_with`, `depends_on`, `relates_to`) |
-| `entity_concepts` / `relation_concepts` / `community_concepts` | Edge Tables | `from_id`, `to_id`, `relation_type` | Multi-layer grounding edges attaching entities, stance-typed relations, and communities to concepts |
+| `concept_hierarchy` / `concept_associations` | Edge Tables | `from_id`, `to_id`, `relation_type`, `signals`* | Acyclic concept DAG (`is_a`, `part_of`) and lateral semantic links (`contrasts_with`, `depends_on`, `relates_to`, `disjoint_with`) |
+| `entity_concepts` / `relation_concepts` / `community_concepts` | Edge Tables | `from_id`, `to_id`, `relation_type`, `signals`* | Multi-layer grounding edges attaching entities, stance-typed relations, and communities to concepts |
 | `{table}_audit` | Audit Table | `audit_id`, `action`, `changed_by`, `changed_at` | Automatic shadow audit logging for all graph mutations |
 | `{table}_data` | History Table | `data_id`, `payload`, `timestamp`, `embedding` | Append-only historical records for vertices and edges |
+
+*\* `signals` JSONB columns and `signal_specs` are provisioned only when `RAGConfig(enable_signals=True)`.*
 
 ---
 
