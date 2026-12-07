@@ -1021,6 +1021,19 @@ Notable observations on an 8B local model:
 - **100.0% (5/5) Adversarial speaker-attribution accuracy** in both arms: every swapped-speaker trap question was caught and corrected rather than hallucinated.
 - **`auto_reinforce_salience` flipped Single-Hop to 100.0% (5/5)** (`+1 / -0 / =21`, zero regressions), surfacing Caroline's adoption-agency summer plans cleanly while promoting core recurring entities (`Caroline`: `0.9973`, `Melanie`: `0.9973`, `LGBTQ Support Group`: `0.9879`).
 
+**Scaled-up 8-session run (Conv 0, sessions `D1..D8` -> 57 entities, 52 relations; 44 balanced official questions across all 5 categories, with tightened relative-date extraction):**
+
+| Official LoCoMo Category | N | Baseline (`enable_signals=False`) | Signals (`auto_reinforce_salience=True`) |
+| :--- | ---: | ---: | ---: |
+| Multi-Hop | 10 | 5 / 10 (50.0%) | **6 / 10 (60.0%, +10.0 pts)** |
+| Temporal | 10 | 6 / 10 (60.0%) | **7 / 10 (70.0%, +10.0 pts)** |
+| Open-Domain | 4 | 2 / 4 (50.0%) | 2 / 4 (50.0%) |
+| Single-Hop | 10 | 9 / 10 (90.0%) | **10 / 10 (100.0%, +10.0 pts)** |
+| Adversarial (false-premise / swapped-speaker) | 10 | **10 / 10 (100.0%)** | 9 / 10 (90.0%) |
+| **Overall** | **44** | **32 / 44 (72.7%)** | **34 / 44 (77.3%, +4.5 pts, +4/-2/=38)** |
+
+Doubling both conversation horizon (4 -> 8 sessions) and question count (22 -> 44 QAs) reproduced the exact same **`+4.5 pts`** overall Signals lift (`77.3% -> 81.8%` at 4 sessions, `72.7% -> 77.3%` at 8 sessions), with `+10.0 pts` gains across Multi-Hop, Temporal, and Single-Hop (**100.0%**).
+
 ### 7. `v1.27.0` batched provenance, `UPDATE`-only tombstoning, and cosine similarity (`evaluation/v127_provenance_tombstone_eval.py`)
 
 Real SEC Boeing 10-K filings (`FY2006`, `FY2018`, `FY2020`, `FY2024`) plus `evaluation/corpus/` excerpts indexed into PostgreSQL 18 with local Ollama `nomic-embed-text` (768-d, \$0.00 API cost, 0 chat calls, 0 raw SQL):

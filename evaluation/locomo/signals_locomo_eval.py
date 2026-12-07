@@ -16,6 +16,7 @@ post-graph-rag and post-graph APIs.
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
 import json
 import re
 import string
@@ -383,11 +384,13 @@ async def run_locomo_eval(max_sessions: int = 4, per_cat: int = 5) -> Dict[str, 
     json_path.write_text(json.dumps(out, indent=2), encoding="utf-8")
 
     s = out["summary"]
+    pg_ver = importlib.metadata.version("post-graph")
+    pgr_ver = importlib.metadata.version("post-graph-rag")
     lines = [
         "# LoCoMo 5-Category Paired Accuracy Report (Local Ollama `qwen3:8b`)",
         "",
         f"* **Timestamp (UTC):** `{out['timestamp_utc']}`",
-        f"* **Stack:** `post-graph==1.19.0`, `post-graph-rag==1.26.0`, PostgreSQL 18, local Ollama `{MODEL_NAME}` + `{EMBED_MODEL}` (**$0.00 API cost**)",
+        f"* **Stack:** `post-graph=={pg_ver}`, `post-graph-rag=={pgr_ver}`, PostgreSQL 18, local Ollama `{MODEL_NAME}` + `{EMBED_MODEL}` (**$0.00 API cost**)",
         f"* **Dataset:** Official Snap Research `locomo10.json` (Conv 0, {len(sessions)} sessions -> {len(ents)} entities, {len(rels)} relations, {len(base_rows)} questions across all 5 categories)",
         "",
         "## Overall Paired Accuracy",
