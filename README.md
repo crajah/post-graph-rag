@@ -70,15 +70,19 @@ Sixteen quarters per company where every metric is restated every quarter and on
 
 ### 3. LoCoMo: multi-session 5-category conversational memory
 
-Official Snap Research [LoCoMo](https://github.com/snap-research/locomo) dataset (`locomo10.json`), evaluated on the same `gemini-3.6-flash` + `gemini-embedding-001` stack via OpenRouter with an **independent 3-model majority judge panel** (`deepseek-v4.1-flash-1017`, `qwen3.8-flash`, `openai/gpt-oss-120b`; inter-rater agreement `96.2%` to `99.6%`, answering model excluded from jury):
+Official Snap Research [LoCoMo](https://github.com/snap-research/locomo) dataset (`locomo10.json`), evaluated on the same `gemini-3.6-flash` + `gemini-embedding-001` stack via OpenRouter with an **independent 3-model majority judge panel** (`deepseek-v4.1-flash-1017` `99.4%`, `qwen3.8-flash` `98.4%`, `openai/gpt-oss-120b` `96.2%` agreement; answering model excluded from jury):
 
-| Slice / Model | N | Overall (All 5) | Cat 1–4 (Mem0 slice) | Single-Hop | Temporal | Multi-Hop | Adversarial |
+| System / Slice | N | Overall (All 5) | Cat 1–4 (Mem0 slice) | Single-Hop | Temporal | Multi-Hop | Adversarial |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **post-graph-rag** · `gemini-3.6-flash` (Conv 0–7, 217 sessions) | **1,586** | **86.9%** | **84.6%** | **91.2%** | **86.3%** | **70.4%** | **95.0%** |
-| **post-graph-rag** · `gemini-3.6-flash` paired Baseline vs Signals (Conv 0–5) | 1,157 | 86.5% / 86.0% | 84.0% / 82.8% | 90.8% / 90.0% | 87.2% / 85.6% | 69.2% / 67.4% | 94.8% / **96.3%** |
+| **post-graph-rag** · `gemini-3.6-flash` (Conv 0–7, 217 sessions, single-pass) | **1,586** | **86.9%** | **84.6%** | **91.2%** | **86.3%** | **70.4%** | **95.0%** |
+| **post-graph-rag** · `gemini-3.6-flash` paired Baseline / Signals (Conv 0–5) | 1,157 | 86.5% / 86.0% | 84.0% / 82.8% | 90.8% / 90.0% | 87.2% / 85.6% | 69.2% / 67.4% | 94.8% / **96.3%** |
 | **post-graph-rag** · local Ollama `qwen3:8b` paired (4 / 8 sessions, \$0 cost) | 22 / 44 | **81.8%** / **77.3%** (+4.5 pts) | - | **100.0%** | 60.0% / **70.0%** | 80.0% / 60.0% | **100.0%** / 90.0% |
+| Zep / Graphiti *(published baseline range)* | 1,540 | - | 74.0%–79.4% | - | - | - | - |
+| Letta *(published baseline)* | 1,540 | - | ~74.0% | - | - | - | - |
+| Mem0 / Mem0-Graph *(published paper baselines)* | 1,540 | - | 66.9%–68.4% | - | - | - | - |
+| Standard Vector RAG *(published baseline)* | 1,540 | - | 58.0%–61.0% | - | - | - | - |
 
-*Qualifications: Conv 0–7 (1,586 of 1,986 QAs, 80% of the full dataset) completed before the run's \$29.40 budget ceiling stopped Conv 8–9; paired Signals (`auto_reinforce_salience`) completed on Conv 0–5 (1,157 QAs x 2 arms = 2,314 answers). Published Mem0/Mem0g Cat 1–4 scores sit at 66.9% / 68.4% and Zep at ~75.1% on different judges/models. Full harness, judge votes, and checkpoints in `evaluation/locomo/`.*
+*Qualifications: Conv 0–7 (1,586 of 1,986 QAs, 80% of the full dataset) completed before the run's \$29.40 budget ceiling stopped Conv 8–9; paired Signals (`auto_reinforce_salience`) completed on Conv 0–5 (1,157 QAs x 2 arms = 2,314 answers). Third-party rows reflect published baseline paper/benchmark ranges on different models and single-LLM judges (newer specialized multi-turn agentic memory systems report higher figures in the 92%–94% range under different harnesses). Full harness, judge votes, and checkpoints ship in `evaluation/locomo/`.*
 
 ### 4. Signals, Retraction, Provenance & Multi-Tenant Scale (PostgreSQL 18, \$0 API cost)
 
