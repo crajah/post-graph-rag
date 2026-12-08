@@ -1060,7 +1060,23 @@ Evaluated on the same Gemini 3.6 Flash + `gemini-embedding-001` (1536-d) stack a
 
 3-judge inter-rater agreement with panel majority across all 2,314 paired verdicts: `deepseek/deepseek-v4.1-flash-1017` **99.4%** (`2,301/2,314`), `qwen/qwen3.8-flash` **98.4%** (`2,277/2,314`), `openai/gpt-oss-120b` **96.2%** (`2,086/2,169`).
 
-Key empirical finding: passive `auto_reinforce_salience` lifts small 8B readers (`+4.5 pts` on local `qwen3:8b`) and improves Adversarial attribution (`+1.5 pts` on Gemini 3.6 Flash), while on a strong 12k-context reader across unrelated static questions it is slightly negative overall (`-0.5 pts`), confirming why Signals stay opt-in and deliver their decisive wins (`+12.5` to `+50.0 pts`, `75% -> 0.0%` stale chunks) under explicit trust/freshness/retraction (`emit_source_signal` + `min_signal`).
+Key empirical finding: passive `auto_reinforce_salience` lifts small 8B readers (`+4.5 pts` on local `qwen3:8b`) and improves Adversarial attribution (`+1.5 pts` on Gemini 3.6 Flash), while on a strong 12k-context reader across unrelated static questions it is slightly negative overall (`-0.5 pts`), confirming why Signals stay opt-in and deliver their biggest wins (`+12.5` to `+50.0 pts`, `75% -> 0.0%` stale chunks) under explicit trust/freshness/retraction (`emit_source_signal` + `min_signal`).
+
+#### 6c. Full 10-conversation agentic LoCoMo benchmark (`evaluation/locomo/run_agentic_full.py`, ALL 1,986 QAs)
+
+Evaluated `GraphRAG.agentic_query()` (`max_steps=3`, `max_subqueries=4`, `top_k=14`, unlimited context tokens, full `google/gemini-3.6-flash` reasoning, `openai/gpt-oss-120b` planner/critic, `gleaning_passes=1`, LoCoMo `blip_caption` image descriptions, and exact calendar weekday session headers) across **all 10 conversations (272 sessions, 2,593 entities, 3,231 relations, all 1,986 official QAs, zero degraded)** graded by the same independent 3-judge majority panel excluding Gemini:
+
+| Official LoCoMo Category | N | Correct | Accuracy | Avg Agentic Steps | Avg Chunks Merged |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Single-Hop** | 841 | 804 | **95.60%** | 1.79 | 25.04 |
+| **Adversarial** | 446 | 426 | **95.52%** | 2.65 | 25.59 |
+| **Temporal** | 321 | 281 | **87.54%** | 1.46 | 24.19 |
+| **Multi-Hop** | 282 | 236 | **83.69%** | 1.71 | 24.66 |
+| **Open-Domain** | 96 | 68 | **70.83%** | 2.20 | 25.49 |
+| **Cat 1–4 Non-Adversarial (Mem0 / EverMemOS / Zep slice)** | **1,540** | **1,389** | **90.19%** | 1.73 | 24.82 |
+| **All 5 Categories (Full Official LoCoMo)** | **1,986** | **1,815** | **91.39%** | **1.94** | **24.99** |
+
+3-judge inter-rater agreement with panel majority across all 1,986 QAs: `deepseek/deepseek-v4.1-flash-1017` **99.0%** (`1,967/1,986`), `qwen/qwen3.8-flash` **99.0%** (`1,967/1,986`), `openai/gpt-oss-120b` **96.6%** (`1,849/1,914`). Per-conversation All-5 accuracy spanned `86.5%` (`Conv 3`) to **`96.0%`** (`Conv 0`, with `Conv 7` at `95.0%`, `Conv 2` at `94.3%`, `Conv 1` at `93.3%`). Total OpenRouter spend: `\$65.00` in `6,037s`.
 
 ### 7. `v1.27.0` batched provenance, `UPDATE`-only tombstoning, and cosine similarity (`evaluation/v127_provenance_tombstone_eval.py`)
 

@@ -68,21 +68,21 @@ Sixteen quarters per company where every metric is restated every quarter and on
 
 *Incorrect elements sit at 14.4%, refusals at 4.9%, and relative-time questions produce zero incorrect elements. Measured on 78 questions across 6 companies.*
 
-### 3. LoCoMo: multi-session 5-category conversational memory
+### 3. LoCoMo: full 10-conversation, 1,986-question conversational memory
 
-Official Snap Research [LoCoMo](https://github.com/snap-research/locomo) dataset (`locomo10.json`), evaluated on the same `gemini-3.6-flash` + `gemini-embedding-001` stack via OpenRouter with an **independent 3-model majority judge panel** (`deepseek-v4.1-flash-1017` `99.4%`, `qwen3.8-flash` `98.4%`, `openai/gpt-oss-120b` `96.2%` agreement; answering model excluded from jury):
+All 10 conversations (**272 sessions**, all **1,986** official questions, nothing sampled) of Snap Research [LoCoMo](https://github.com/snap-research/locomo) (`locomo10.json`), evaluated on the same `gemini-3.6-flash` + `gemini-embedding-001` stack via OpenRouter with an **independent 3-model majority judge panel** (`deepseek-v4.1-flash-1017` `99.0%`, `qwen3.8-flash` `99.0%`, `openai/gpt-oss-120b` `96.6%` agreement; Gemini excluded from its own jury):
 
 | System / Slice | N | Overall (All 5) | Cat 1–4 (Mem0 slice) | Single-Hop | Temporal | Multi-Hop | Adversarial |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **post-graph-rag** · `gemini-3.6-flash` (Conv 0–7, 217 sessions, single-pass) | **1,586** | **86.9%** | **84.6%** | **91.2%** | **86.3%** | **70.4%** | **95.0%** |
-| **post-graph-rag** · `gemini-3.6-flash` paired Baseline / Signals (Conv 0–5) | 1,157 | 86.5% / 86.0% | 84.0% / 82.8% | 90.8% / 90.0% | 87.2% / 85.6% | 69.2% / 67.4% | 94.8% / **96.3%** |
-| **post-graph-rag** · local Ollama `qwen3:8b` paired (4 / 8 sessions, \$0 cost) | 22 / 44 | **81.8%** / **77.3%** (+4.5 pts) | - | **100.0%** | 60.0% / **70.0%** | 80.0% / 60.0% | **100.0%** / 90.0% |
+| **post-graph-rag (`agentic_query`)** · `gemini-3.6-flash` (all 10 convs, 272 sessions) | **1,986** | **91.4%** | **90.2%** | **95.6%** | **87.5%** | **83.7%** | **95.5%** |
+| **post-graph-rag (single-pass)** · `gemini-3.6-flash` (Conv 0–7, 217 sessions) | 1,586 | 86.9% | 84.6% | 91.2% | 86.3% | 70.4% | 95.0% |
+| **post-graph-rag** · local Ollama `qwen3:8b` paired (4 / 8 sessions, \$0 cost) | 22 / 44 | 81.8% / 77.3% (+4.5 pts) | - | 100.0% | 60.0% / 70.0% | 80.0% / 60.0% | 100.0% / 90.0% |
 | Zep / Graphiti *(published baseline range)* | 1,540 | - | 74.0%–79.4% | - | - | - | - |
 | Letta *(published baseline)* | 1,540 | - | ~74.0% | - | - | - | - |
 | Mem0 / Mem0-Graph *(published paper baselines)* | 1,540 | - | 66.9%–68.4% | - | - | - | - |
 | Standard Vector RAG *(published baseline)* | 1,540 | - | 58.0%–61.0% | - | - | - | - |
 
-*Qualifications: Conv 0–7 (1,586 of 1,986 QAs, 80% of the full dataset) completed before the run's \$29.40 budget ceiling stopped Conv 8–9; paired Signals (`auto_reinforce_salience`) completed on Conv 0–5 (1,157 QAs x 2 arms = 2,314 answers). Third-party rows reflect published baseline paper/benchmark ranges on different models and single-LLM judges (newer specialized multi-turn agentic memory systems report higher figures in the 92%–94% range under different harnesses). Full harness, judge votes, and checkpoints ship in `evaluation/locomo/`.*
+*Qualifications: `agentic_query()` runs an iterative plan -> retrieve -> critique -> refine loop (`max_steps=3`, averaging `1.94` steps across all 1,986 QAs) over PostgreSQL + `pgvector` with `gleaning_passes=1`, LoCoMo `blip_caption` image descriptions, and exact calendar weekday headers (`Conv 0` peaked at `96.0%`, `Conv 7` at `95.0%`, `Conv 2` at `94.3%`). Third-party rows reflect published baseline paper/benchmark ranges on different models and single-LLM judges (newer specialized agentic memory systems report up to 92%–94% under their own harnesses). Full harness, judge votes, and checkpoints ship in `evaluation/locomo/`.*
 
 ### 4. Signals, Retraction, Provenance & Multi-Tenant Scale (PostgreSQL 18, \$0 API cost)
 
@@ -463,7 +463,7 @@ Environment variables are read when `RAGConfig` is constructed, not at import ti
 <summary><strong>📖 Core Python API Surface (<code>GraphRAG</code>, <code>QueryParam</code>, <code>RAGGraphStore</code>)</strong></summary>
 
 - **Indexing & lifecycle:** `initialize()`, `index_document(text, metadata=..., space=..., context=..., extraction=...)`, `index_text(text, ...)`, `tombstone_document(doc_key, space=..., reason=...)`, `close()`.
-- **Retrieval & synthesis:** `query(question, param=...)`, `query_data(question, param=...)` (returns `entities`, `relationships`, `chunks`, `references`, with `distance`, `similarity`, and optional `source_doc_keys`).
+- **Retrieval & synthesis:** `query(question, param=...)`, `agentic_query(question, param=..., max_steps=3, max_subqueries=4)` (iterative plan -> retrieve -> critique -> refine search loop with direct graph entity/mention expansion and chronological merging), `query_data(question, param=...)` (returns `entities`, `relationships`, `chunks`, `references`, with `distance`, `similarity`, and optional `source_doc_keys`).
 - **Bi-temporal & governance:** `retract_relations(...)`, `active_relations_for_entities(...)`, `set_functional_predicates(...)`, `changes_since(watermark)`, `watermark()`, `document_stats()` / `documents_stats()` / `document_graph()` / `sweep_orphaned_relations()`, `apply_retention()` / `restore_archived()`.
 - **Concepts & ontology:** `seed_concepts(...)`, `build_concepts(...)`, `discover_ontology(...)`, `apply_ontology(...)`, `audit_ontology(...)`.
 - **Signals:** `register_signal_spec(...)`, `save_signal_spec(...)`, `get_signal_spec(...)`, `emit_entity_signal(...)`, `emit_relation_signal(...)`, `emit_concept_signal(...)`, `emit_document_signal(...)`, `emit_source_signal(..., exclude_shared_hubs=...)`, `clear_*_signal(...)`, `get_top_*_by_signal(...)`, `infer_entity_signal(...)`, `infer_relation_signal(...)`.

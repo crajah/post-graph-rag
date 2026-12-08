@@ -1,12 +1,15 @@
 import asyncio
 import inspect
+import json
 import logging
 import math
 import re
+from dataclasses import replace as _dc_replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from post_graph import Edge, Vertex, WireBytesCallback, evaluate_signal_channel
+from pydantic import BaseModel, Field
 
 from post_graph_rag.chunking import make_paragraph_chunker
 from post_graph_rag.communities import default_detector, group_by_community
@@ -3217,6 +3220,465 @@ Reference Document List:
             "retrieved_communities": [c["title"] for c in data.get("communities", [])],
             "retrieved_concepts": [c["name"] for c in data.get("concepts", [])],
             "references": data["references"]
+        }
+
+    async def agentic_query(
+        self,
+        question: str,
+        param: Optional[QueryParam] = None,
+        *,
+        max_steps: int = 3,
+        max_subqueries: int = 4,
+        top_k: Optional[int] = None,
+        answer_instructions: Optional[str] = None,
+        chronological_chunks: bool = True,
+    ) -> Dict[str, Any]:
+        """Multi-step agentic search loop over the hybrid PostgreSQL knowledge graph.
+
+        Executes iterative plan -> retrieve -> critique -> refine rounds using
+        ``query_data()`` plus direct graph entity/mention expansion before
+        synthesizing the final answer over the merged, deduplicated evidence pool.
+        """
+        class _AgenticSearchPlan(BaseModel):
+            subqueries: List[str] = Field(
+                default_factory=list,
+                description="2 to 4 complementary search queries covering every entity, facet, synonym, photo/attachment detail, and temporal angle of the question.",
+            )
+            target_entities: List[str] = Field(
+                default_factory=list,
+                description="Up to 3 exact entity or person names to inspect directly in the knowledge graph.",
+            )
+
+        class _AgenticEvidenceCritique(BaseModel):
+            sufficient: bool = Field(
+                description="True only if the retrieved passages and graph relations already provide complete, unambiguous evidence for every facet, enumeration item, date, and speaker in the question."
+            )
+            missing_facets: str = Field(
+                default="",
+                description="Brief note on what is still missing or uncertain (empty if sufficient).",
+            )
+            follow_up_queries: List[str] = Field(
+                default_factory=list,
+                description="Up to 3 targeted new search queries (not repeating prior queries) to recover missing items, alternate phrasings, dates, or events.",
+            )
+            inspect_entities: List[str] = Field(
+                default_factory=list,
+                description="Up to 3 additional entity or person names to expand directly via graph neighborhood and mention lookup.",
+            )
+
+        p = param if param is not None else QueryParam()
+        if top_k is not None:
+            p = _dc_replace(p, top_k=top_k)
+        mode = p.mode
+        valid_modes = ("local", "global", "hybrid", "mix", "naive", "bypass")
+        if mode not in valid_modes:
+            raise ValueError(f"Unknown query mode {mode!r}; expected one of {list(valid_modes)}.")
+
+        target_space = p.space or self.config.space
+        steps_cap = max(1, int(max_steps))
+        subq_cap = max(1, int(max_subqueries))
+
+        # Unified deduplicated evidence pools
+        chunks_by_id: Dict[str, Dict[str, Any]] = {}
+        chunk_order: List[str] = []
+        entities_by_key: Dict[str, Dict[str, Any]] = {}
+        rels_by_key: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        comms_by_title: Dict[str, Dict[str, Any]] = {}
+        concepts_by_name: Dict[str, Dict[str, Any]] = {}
+        refs_seen: Set[str] = set()
+        references: List[Dict[str, Any]] = []
+
+        executed_queries: List[str] = []
+        executed_queries_norm: Set[str] = set()
+        inspected_entities: List[str] = []
+        inspected_entities_norm: Set[str] = set()
+
+        def _merge_qd(qd: Dict[str, Any]) -> Tuple[int, int]:
+            d = qd.get("data") or {}
+            new_c = 0
+            new_r = 0
+            for ch in d.get("chunks") or []:
+                cid = str(ch.get("chunk_id") or ch.get("id") or hash(ch.get("content", "")))
+                if cid not in chunks_by_id:
+                    chunks_by_id[cid] = ch
+                    chunk_order.append(cid)
+                    new_c += 1
+            for ent in d.get("entities") or []:
+                ekey = str(ent.get("entity_name") or "").strip().lower()
+                if ekey and ekey not in entities_by_key:
+                    entities_by_key[ekey] = ent
+            for rel in d.get("relationships") or []:
+                rkey = (
+                    str(rel.get("src_id") or "").lower(),
+                    str(rel.get("relation_type") or "").lower(),
+                    str(rel.get("tgt_id") or "").lower(),
+                    rel.get("valid_from"),
+                    rel.get("valid_to"),
+                    bool(rel.get("negated", False)),
+                )
+                if rkey not in rels_by_key:
+                    rels_by_key[rkey] = rel
+                    new_r += 1
+            for com in d.get("communities") or []:
+                t = str(com.get("title") or "")
+                if t and t not in comms_by_title:
+                    comms_by_title[t] = com
+            for con in d.get("concepts") or []:
+                n = str(con.get("name") or "")
+                if n and n not in concepts_by_name:
+                    concepts_by_name[n] = con
+            for ref in d.get("references") or []:
+                r_key = json.dumps(ref, sort_keys=True, default=str) if isinstance(ref, dict) else str(ref)
+                if r_key not in refs_seen:
+                    refs_seen.add(r_key)
+                    references.append(ref)
+            return new_c, new_r
+
+        async def _expand_entities(names: Sequence[str]) -> Tuple[int, int]:
+            added_c = 0
+            added_r = 0
+            new_names = []
+            for nm in names:
+                cleaned = str(nm or "").strip()
+                if cleaned and cleaned.lower() not in inspected_entities_norm:
+                    inspected_entities_norm.add(cleaned.lower())
+                    inspected_entities.append(cleaned)
+                    new_names.append(cleaned)
+            if not new_names:
+                return 0, 0
+
+            found_ids: List[str] = []
+            for nm in new_names:
+                try:
+                    v = await self.store.find_entity_by_name(nm, space=target_space)
+                except Exception:
+                    v = None
+                if v is None:
+                    continue
+                found_ids.append(str(v.id))
+                ename = str(v.payload.get("name") or nm)
+                if ename.lower() not in entities_by_key:
+                    entities_by_key[ename.lower()] = {
+                        "entity_name": ename,
+                        "entity_type": v.payload.get("type", "Concept"),
+                        "description": v.payload.get("description", ""),
+                    }
+                try:
+                    nbrs = await self.store.get_neighborhood(
+                        v.id,
+                        max_hops=1,
+                        space=target_space,
+                        direction="both",
+                        as_of=p.as_of,
+                        as_believed_at=p.as_believed_at,
+                        include_superseded=bool(p.include_superseded),
+                    )
+                except Exception:
+                    nbrs = []
+                for edge, src_v, tgt_v in nbrs:
+                    ep = edge.payload or {}
+                    src_name = (src_v.payload or {}).get("name", str(edge.from_id))
+                    tgt_name = (tgt_v.payload or {}).get("name", str(edge.to_id))
+                    rel_dict = {
+                        "src_id": src_name,
+                        "tgt_id": tgt_name,
+                        "relation_type": edge.relation_type,
+                        "description": ep.get("description", ""),
+                        "weight": ep.get("weight", 1.0),
+                        "valid_from": ep.get("valid_from"),
+                        "valid_to": ep.get("valid_to"),
+                        "negated": bool(ep.get("negated", False)),
+                    }
+                    rkey = (
+                        src_name.lower(),
+                        str(edge.relation_type).lower(),
+                        tgt_name.lower(),
+                        rel_dict["valid_from"],
+                        rel_dict["valid_to"],
+                        rel_dict["negated"],
+                    )
+                    if rkey not in rels_by_key:
+                        rels_by_key[rkey] = rel_dict
+                        added_r += 1
+
+            if found_ids:
+                try:
+                    mention_docs = await self.store.find_chunks_mentioning(
+                        found_ids,
+                        limit=max(6, p.top_k),
+                        space=target_space,
+                        exclude_ids=list(chunks_by_id.keys()),
+                    )
+                except Exception:
+                    mention_docs = []
+                for dv in mention_docs:
+                    cid = str(dv.id)
+                    if cid not in chunks_by_id:
+                        chunks_by_id[cid] = {
+                            "chunk_id": cid,
+                            "content": (dv.payload or {}).get("text", ""),
+                            "metadata": (dv.payload or {}).get("metadata") or {},
+                        }
+                        chunk_order.append(cid)
+                        added_c += 1
+            return added_c, added_r
+
+        async def _run_queries(queries: Sequence[str]) -> Tuple[int, int]:
+            to_run: List[str] = []
+            for q_str in queries:
+                cleaned = str(q_str or "").strip()
+                norm = cleaned.lower()
+                if cleaned and norm not in executed_queries_norm:
+                    executed_queries_norm.add(norm)
+                    executed_queries.append(cleaned)
+                    to_run.append(cleaned)
+            if not to_run:
+                return 0, 0
+            step_qp = _dc_replace(
+                p,
+                hl_keywords=None,
+                ll_keywords=None,
+                subqueries=None,
+                only_need_context=False,
+            )
+            results = await asyncio.gather(
+                *(self.query_data(sq, step_qp) for sq in to_run),
+                return_exceptions=True,
+            )
+            tot_c = 0
+            tot_r = 0
+            for res in results:
+                if isinstance(res, dict):
+                    nc, nr = _merge_qd(res)
+                    tot_c += nc
+                    tot_r += nr
+            return tot_c, tot_r
+
+        # Step 1: Decompose question into complementary search queries
+        plan_prompt = (
+            "You are a search planner for a bi-temporal knowledge graph over multi-session conversations and documents.\n"
+            f"Break the user's question into up to {subq_cap} concise, complementary search queries that together uncover ALL relevant facts, "
+            "alternate phrasings, enumeration items (e.g., all activities/books/events/hobbies), photo/image captions, and dates.\n"
+            "Also list up to 3 exact entity or speaker names worth inspecting directly in the graph.\n\n"
+            f"Question: {question}"
+        )
+        initial_queries: List[str] = [question]
+        initial_entities: List[str] = []
+        try:
+            plan = await self.llm.chat_completion(
+                messages=[{"role": "user", "content": plan_prompt}],
+                response_format=_AgenticSearchPlan,
+                role="auxiliary",
+            )
+            if isinstance(plan, _AgenticSearchPlan):
+                initial_queries.extend(plan.subqueries[:subq_cap])
+                initial_entities.extend(plan.target_entities[:3])
+        except Exception as exc:
+            logger.debug("Agentic planner fallback to direct query (%s)", str(exc)[:120])
+
+        steps_taken = 1
+        await _run_queries(initial_queries)
+        if initial_entities:
+            await _expand_entities(initial_entities)
+
+        # Steps 2..max_steps: Self-critique evidence pool and fill any missing facets
+        for _step_num in range(2, steps_cap + 1):
+            digest_chunks = []
+            for cid in chunk_order[:24]:
+                ch = chunks_by_id[cid]
+                doc_label = (ch.get("metadata") or {}).get("document", cid)
+                snippet = str(ch.get("content") or "").replace("\n", " ")[:360]
+                digest_chunks.append(f"- [{doc_label}] {snippet}")
+            digest_rels = [
+                f"- ({r['src_id']}) --[{r['relation_type']}]--> ({r['tgt_id']}) "
+                f"[{r.get('valid_from') or '?'}..{r.get('valid_to') or 'open'}]: {str(r.get('description') or '')[:120]}"
+                for r in list(rels_by_key.values())[:35]
+            ]
+            critic_prompt = (
+                "You are reviewing the evidence retrieved so far to answer a user question.\n"
+                "Check carefully whether any part of the question is still incomplete: missing items in a list/enumeration, "
+                "missing dates or temporal context, missing shared photo/image descriptions, or confusion between two speakers.\n"
+                "If the evidence is already sufficient (or clearly confirms a false premise / swapped speaker), set sufficient=true.\n"
+                "Otherwise set sufficient=false and propose up to 3 NEW targeted follow-up queries (do NOT repeat prior queries) "
+                "and/or up to 3 entity names to inspect.\n\n"
+                f"Question: {question}\n"
+                f"Queries already executed: {executed_queries}\n\n"
+                f"Retrieved chunks ({len(chunk_order)} total, showing up to 24):\n"
+                + ("\n".join(digest_chunks) if digest_chunks else "None")
+                + f"\n\nRetrieved graph relations ({len(rels_by_key)} total, showing up to 35):\n"
+                + ("\n".join(digest_rels) if digest_rels else "None")
+            )
+            try:
+                critique = await self.llm.chat_completion(
+                    messages=[{"role": "user", "content": critic_prompt}],
+                    response_format=_AgenticEvidenceCritique,
+                    role="auxiliary",
+                )
+            except Exception as exc:
+                logger.debug("Agentic critic stopped early (%s)", str(exc)[:120])
+                break
+
+            if not isinstance(critique, _AgenticEvidenceCritique) or critique.sufficient:
+                break
+
+            new_qs = [
+                q for q in critique.follow_up_queries[:3]
+                if q and q.strip().lower() not in executed_queries_norm
+            ]
+            new_ents = [
+                e for e in critique.inspect_entities[:3]
+                if e and e.strip().lower() not in inspected_entities_norm
+            ]
+            if not new_qs and not new_ents:
+                break
+
+            steps_taken += 1
+            added_c1, added_r1 = await _run_queries(new_qs)
+            added_c2, added_r2 = await _expand_entities(new_ents)
+            if (added_c1 + added_r1 + added_c2 + added_r2) == 0:
+                break
+
+        # Assemble final merged evidence, optionally ordered chronologically
+        ordered_chunks = [chunks_by_id[cid] for cid in chunk_order]
+        if chronological_chunks and ordered_chunks:
+            def _chunk_chrono_key(item: Tuple[int, Dict[str, Any]]) -> Tuple[int, int, str, int]:
+                orig_idx, ch = item
+                meta = ch.get("metadata") or {}
+                doc_s = str(meta.get("document") or meta.get("category") or "")
+                m_sess = re.search(r"session_(\d+)", doc_s, re.IGNORECASE)
+                if m_sess:
+                    return (0, int(m_sess.group(1)), doc_s, orig_idx)
+                content_head = str(ch.get("content") or "")[:160]
+                m_iso = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", content_head)
+                if m_iso:
+                    return (1, 0, m_iso.group(1), orig_idx)
+                return (2, orig_idx, doc_s, orig_idx)
+
+            ordered_chunks = [ch for _, ch in sorted(enumerate(ordered_chunks), key=_chunk_chrono_key)]
+
+        merged_entities = list(entities_by_key.values())
+        merged_rels = list(rels_by_key.values())
+        merged_comms = list(comms_by_title.values())
+        merged_concepts = list(concepts_by_name.values())
+
+        if p.only_need_context:
+            return {
+                "question": question,
+                "mode": mode,
+                "context": {
+                    "chunks": ordered_chunks,
+                    "entities": merged_entities,
+                    "relationships": merged_rels,
+                    "communities": merged_comms,
+                    "concepts": merged_concepts,
+                    "references": references,
+                },
+                "agentic_trace": {
+                    "steps": steps_taken,
+                    "queries_executed": executed_queries,
+                    "entities_inspected": inspected_entities,
+                    "total_chunks": len(ordered_chunks),
+                    "total_entities": len(merged_entities),
+                    "total_relationships": len(merged_rels),
+                },
+            }
+
+        # Format full merged context (honoring caller token budgets; None = unlimited)
+        doc_passages = [
+            f"[{idx + 1}] {ch['content']}" + format_signal_tag(ch.get("signals"))
+            for idx, ch in enumerate(ordered_chunks)
+        ]
+        entity_passages = [
+            f"- {e['entity_name']} ({e.get('entity_type', 'Concept')}){format_signal_tag(e.get('signals'))}: "
+            f"{e.get('description', '')}"
+            for e in merged_entities
+        ]
+        triple_passages = []
+        for r in merged_rels:
+            v_from = r.get("valid_from")
+            v_to = r.get("valid_to")
+            period = ""
+            if v_from or v_to:
+                period = f" [from {v_from or '?'} to {v_to or 'present'}]"
+            neg = " [NEGATED]" if r.get("negated") else ""
+            triple_passages.append(
+                f"- ({r['src_id']}) --[{r['relation_type']}]{neg}--> ({r['tgt_id']}){period}"
+                f"{format_signal_tag(r.get('signals'))}: {r.get('description', '')}"
+            )
+        community_passages = [
+            f"- {c.get('title')}: {c.get('summary', '')}" for c in merged_comms
+        ]
+
+        doc_context = _truncate_by_tokens(doc_passages, _share(p.max_total_tokens, 2)) if doc_passages else "None"
+        entity_context = _truncate_by_tokens(entity_passages, p.max_entity_tokens) if entity_passages else "None"
+        graph_context = _truncate_by_tokens(triple_passages, p.max_relation_tokens) if triple_passages else "None"
+        community_context = _truncate_by_tokens(community_passages, _share(p.max_total_tokens, 3)) if community_passages else "None"
+        ref_list_str = "\n".join([
+            f"- [{idx + 1}] {(ch.get('metadata') or {}).get('document', 'Document Chunk ' + str(ch.get('chunk_id')))}"
+            for idx, ch in enumerate(ordered_chunks)
+        ])
+
+        extra_guidance = f"\n5. {answer_instructions.strip()}" if answer_instructions else ""
+        prompt = f"""---Role---
+You are an expert AI assistant synthesizing information from a Knowledge Base after a {steps_taken}-step agentic search.
+Your answer should be formatted in: {p.response_type}.
+
+---Retrieved Context (Chronologically Ordered Passages + Knowledge Graph)---
+
+Knowledge Base Themes:
+{community_context}
+
+Retrieved Document Passages:
+{doc_context}
+
+Retrieved Key Entities:
+{entity_context}
+
+Retrieved Graph Relationships:
+{graph_context}
+
+Reference Document List:
+{ref_list_str or 'None'}
+
+---User Question---
+{question}
+
+---Instructions---
+1. Answer the question thoroughly and directly using all relevant facts from the retrieved passages and graph relationships.
+2. When a question asks for multiple items, activities, books, events, or traits, combine every relevant mention across all retrieved sessions rather than stopping at the first match.
+3. Pay strict attention to attribution (which person said or did each thing) and exact dates/relative time expressions anchored to each session header.
+4. If citing specific document chunks, refer to them using reference IDs like [1], [2].{extra_guidance}
+"""
+
+        messages = [{"role": "system", "content": "You are a precise, thorough Knowledge Graph RAG assistant."}]
+        if p.conversation_history:
+            messages.extend(p.conversation_history)
+        messages.append({"role": "user", "content": prompt})
+
+        answer = await self.llm.chat_completion(messages, role="synthesis")
+
+        return {
+            "question": question,
+            "answer": answer,
+            "mode": mode,
+            "keywords": {"high_level": [], "low_level": []},
+            "retrieved_documents": ordered_chunks,
+            "retrieved_entities": [e["entity_name"] for e in merged_entities],
+            "retrieved_graph_triples": [
+                f"({r['src_id']}) --[{r['relation_type']}]--> ({r['tgt_id']})"
+                for r in merged_rels
+            ],
+            "retrieved_communities": [c["title"] for c in merged_comms],
+            "retrieved_concepts": [c["name"] for c in merged_concepts],
+            "references": references,
+            "agentic_trace": {
+                "steps": steps_taken,
+                "queries_executed": executed_queries,
+                "entities_inspected": inspected_entities,
+                "total_chunks": len(ordered_chunks),
+                "total_entities": len(merged_entities),
+                "total_relationships": len(merged_rels),
+            },
         }
 
     # ------------------------------------------------------------ Signals API
