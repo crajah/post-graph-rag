@@ -819,7 +819,8 @@ Paired local evaluations on Ollama (`qwen3:8b` + `nomic-embed-text`, `$0.00` API
 | LongMemEval `knowledge-update` (8 instances, relation-only) | `6/8` (`75.0%`) | **`7/8` (`87.5%`, `+12.5 pts`, `+1/-0`)** with `min_signal=-0.2` |
 | LongMemEval `knowledge-update` (4 hard instances, relation + chunk) | `2/4` (`50.0%`) | **`4/4` (`100.0%`, `+50.0 pts`, `+2/-0`)** with `emit_source_signal` + `min_signal=-0.2` |
 | LoCoMo 5-category paired benchmark (4 sessions, 22 official QAs) | `17/22` (`77.3%`) | **`18/22` (`81.8%`, `+4.5 pts`, `+1/-0`)**; **100% Single-Hop**, **100% Adversarial** |
-| LoCoMo 5-category paired benchmark (8 sessions, 44 official QAs) | `32/44` (`72.7%`) | **`34/44` (`77.3%`, `+4.5 pts`, `+4/-2`)**; **100% Single-Hop**, `+10 pts` Multi-Hop & Temporal |
+| LoCoMo 5-category paired benchmark (8 sessions, 44 official QAs, local `qwen3:8b`) | `32/44` (`72.7%`) | **`34/44` (`77.3%`, `+4.5 pts`, `+4/-2`)**; **100% Single-Hop**, `+10 pts` Multi-Hop & Temporal |
+| LoCoMo multi-conversation (`google/gemini-3.6-flash`, 3-judge panel, Conv 0–7, `1,586` QAs) | **`86.9%` All-5** (`84.6%` Cat 1–4) | Paired Conv 0–5 (`1,157` QAs): `86.5%` base / `86.0%` salience (**`96.3%`** Adversarial `+1.5 pts`); **91.2%** Single-Hop, **86.3%** Temporal |
 | `v1.27.0` batched provenance & zero-`DELETE` tombstoning (`5` invariants) | `75.0%` stale chunks | **`1.0000`** `source_doc_keys` P/R/F1, **`0.0%`** stale leak, **`0`** SQL `DELETE`s, **`0%`** cross-space leak |
 | Multi-tenant scale & concurrency (`6` partitions, `150` chunks, `24` concurrent Qs) | N/A | **`14.62 QPS`**, **`0.0%`** cross-realm/space leak, **`100.0%` Recall@5**, **`0.000000`** retraction residual |
 

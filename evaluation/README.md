@@ -1034,6 +1034,34 @@ Notable observations on an 8B local model:
 
 Doubling both conversation horizon (4 -> 8 sessions) and question count (22 -> 44 QAs) reproduced the exact same **`+4.5 pts`** overall Signals lift (`77.3% -> 81.8%` at 4 sessions, `72.7% -> 77.3%` at 8 sessions), with `+10.0 pts` gains across Multi-Hop, Temporal, and Single-Hop (**100.0%**).
 
+#### 6b. Multi-conversation LoCoMo benchmark on `google/gemini-3.6-flash` + independent 3-judge panel (`evaluation/locomo/run_full_paired.py`)
+
+Evaluated on the same Gemini 3.6 Flash + `gemini-embedding-001` (1536-d) stack as LongMemEval and ECT-QA via OpenRouter (`top_k=12`, `max_total_tokens=12000`, `max_entity_tokens=1500`, `max_relation_tokens=2000`, `reasoning_effort="low"`), graded by an independent 3-model majority panel excluding Gemini (`openai/gpt-oss-120b`, `deepseek/deepseek-v4.1-flash-1017`, `qwen/qwen3.8-flash`):
+
+**8 Complete Conversations Baseline (Conv 0–7, 217 sessions, `N = 1,586` of 1,986 official QAs):**
+
+| Official LoCoMo Category | N | Baseline (`google/gemini-3.6-flash`) |
+| :--- | ---: | ---: |
+| Single-Hop | 681 | **621 / 681 (91.2%)** |
+| Temporal | 256 | **221 / 256 (86.3%)** |
+| Multi-Hop | 213 | **150 / 213 (70.4%)** |
+| Open-Domain | 76 | 45 / 76 (59.2%) |
+| Adversarial (swapped-speaker / false premise) | 360 | **342 / 360 (95.0%)** |
+| **Cat 1–4 Non-Adversarial (Mem0 protocol slice)** | **1,226** | **1,037 / 1,226 (84.6%)** |
+| **All 5 Categories** | **1,586** | **1,379 / 1,586 (86.9%)** |
+
+**6 Complete Paired Conversations (`Conv 0–5`, 156 sessions, `N = 1,157` QAs x 2 arms = 2,314 answers):**
+
+| Benchmark Slice | N | Baseline (`enable_signals=False`) | Signals (`auto_reinforce_salience=True`) | Delta | Better / Worse / Unchanged |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **All 5 Categories** | 1,157 | **1,001 / 1,157 (86.5%)** | 995 / 1,157 (86.0%) | -0.5 pts | +22 / -28 / =1,107 |
+| **Cat 1–4 Non-Adversarial** | 885 | **743 / 885 (84.0%)** | 733 / 885 (82.8%) | -1.1 pts | +15 / -25 / =845 |
+| Adversarial slice | 272 | 258 / 272 (94.8%) | **262 / 272 (96.3%)** | **+1.5 pts** | **+7 / -3 / =262** |
+
+3-judge inter-rater agreement with panel majority across all 2,314 paired verdicts: `deepseek/deepseek-v4.1-flash-1017` **99.4%** (`2,301/2,314`), `qwen/qwen3.8-flash` **98.4%** (`2,277/2,314`), `openai/gpt-oss-120b` **96.2%** (`2,086/2,169`).
+
+Key empirical finding: passive `auto_reinforce_salience` lifts small 8B readers (`+4.5 pts` on local `qwen3:8b`) and improves Adversarial attribution (`+1.5 pts` on Gemini 3.6 Flash), while on a strong 12k-context reader across unrelated static questions it is slightly negative overall (`-0.5 pts`), confirming why Signals stay opt-in and deliver their decisive wins (`+12.5` to `+50.0 pts`, `75% -> 0.0%` stale chunks) under explicit trust/freshness/retraction (`emit_source_signal` + `min_signal`).
+
 ### 7. `v1.27.0` batched provenance, `UPDATE`-only tombstoning, and cosine similarity (`evaluation/v127_provenance_tombstone_eval.py`)
 
 Real SEC Boeing 10-K filings (`FY2006`, `FY2018`, `FY2020`, `FY2024`) plus `evaluation/corpus/` excerpts indexed into PostgreSQL 18 with local Ollama `nomic-embed-text` (768-d, \$0.00 API cost, 0 chat calls, 0 raw SQL):
