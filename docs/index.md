@@ -1,20 +1,20 @@
 ---
 layout: default
-title: "post-graph-rag: A Knowledge Graph That Can Change Its Mind"
-description: "Every production knowledge graph only grows. post-graph-rag closes facts a later document contradicts — bi-temporal, queryable predicates, entirely on PostgreSQL — and beats Graphiti's strongest published LongMemEval configuration on all six question types."
+title: "post-graph-rag (v1.29.0): A Knowledge Graph That Can Change Its Mind"
+description: "Bi-temporal Graph RAG (v1.29.0) on PostgreSQL + pgvector: deterministic supersession, Continuous-Time Signals, Semantic Concepts & Ontology, Predicted vs. Actual Value Learning, Probabilistic Graph Model (PGM), and a 28-tool zero-key MCP server. 94.0% LongMemEval, 91.4% LoCoMo (1,986 QAs), 80.7% ECT-QA."
 ---
 
-# post-graph-rag: A Knowledge Graph That Can Change Its Mind
+# post-graph-rag (`v1.29.0`): A Knowledge Graph That Can Change Its Mind
 
-### Every graph in production only grows. This one closes facts that a later document contradicts — bi-temporally, with queryable predicates, on the PostgreSQL you already run
+### Bi-temporal Graph RAG, Continuous-Time Signals, Semantic Concepts & Ontology, Predicted vs. Actual Value, Probabilistic Graph Model (PGM), and a 28-tool MCP server on PostgreSQL + `pgvector`
 
-**[GitHub](https://github.com/crajah/post-graph-rag)** · **[PyPI](https://pypi.org/project/post-graph-rag/)** · `pip install post-graph-rag` · Apache 2.0
+**[GitHub](https://github.com/crajah/post-graph-rag)** · **[PyPI (`v1.29.0`)](https://pypi.org/project/post-graph-rag/)** · **[MCP (`v0.3.0`, 28 tools)](mcp.html)** · **[Value Learning](value-learning.html)** · **[PGM](pgm.html)** · **[arXiv v4](https://arxiv.org/abs/2608.24921)** · `pip install post-graph-rag` · Apache 2.0
 
 ---
 
 ### Start here
 
-**In Claude Code, Gemini CLI, Cursor, or VS Code (MCP — 20 seconds, zero API keys):**
+**In Claude Code, Gemini CLI, Cursor, or VS Code (MCP: 20 seconds, zero API keys, 28 tools):**
 
 ```bash
 # Claude Code (bundles embedded PostgreSQL 16 + pgvector + local ONNX embeddings)
@@ -24,7 +24,7 @@ claude mcp add post-graph-rag -- uvx --python 3.12 --from "post-graph-rag-mcp[em
 gemini mcp add post-graph-rag uvx -- --python 3.12 --from "post-graph-rag-mcp[embedded,local-embed]" post-graph-rag-mcp
 ```
 
-**As a Python library (`post-graph-rag` v1.29.0):**
+**As a Python library (`post-graph-rag` `v1.29.0`, built on `post-graph>=1.22.0`):**
 
 ```bash
 pip install post-graph-rag
@@ -33,7 +33,14 @@ createdb mydb && psql -d mydb -c "CREATE EXTENSION vector;"
 
 No local Postgres? Use free-tier Neon or Supabase in 60 seconds via the [cloud quickstart](https://github.com/crajah/post-graph-rag/blob/main/examples/00_neon_supabase_quickstart.md). Then point it at any OpenAI-compatible endpoint and run [`examples/02_supersession.py`](https://github.com/crajah/post-graph-rag/tree/main/examples): three filings arrive in order, each naming a different CFO, and you get one current answer with the other two returned as prior holders rather than as competing present-tense facts. It costs a fraction of a cent and takes about a minute.
 
-**[GitHub](https://github.com/crajah/post-graph-rag)** · **[Claude / Gemini / Cursor MCP Guide](mcp.html)** · **[Value Learning](value-learning.html)** · **[Probabilistic Graph Model](pgm.html)** · **[Runnable examples](https://github.com/crajah/post-graph-rag/tree/main/examples)** · **[The paper](https://arxiv.org/abs/2608.24921)** · **[post-graph, the layer underneath](https://github.com/crajah/post-graph)** · Apache 2.0
+**What's new in `v1.23` to `v1.29` (all strictly opt-in, zero schema or query overhead when disabled):**
+- **Probabilistic Graph Model (`v1.29.0`):** Pure-Python Discrete Factor Graph compiler and damped Loopy Belief Propagation (zero NumPy required; `11.67 ms` median on 150 vars / 180 factors), Dawid-Skene latent source reliability `E[R_d]`, calibrated uncertainty vs. active contradiction (`conflict_score`), bi-temporal zero-leakage safety, and counterfactual `query_conditional()`. See **[PGM Guide](pgm.html)**.
+- **Predicted vs. Actual Value Learning (`v1.28.0`):** Zero-LLM 3-factor cold-start utility predictor (`predict_value()` in `5.43 ms` median), immutable PostgreSQL `outcome_events` ledger, context-aware ranking (`quick_solo_lunch` vs. `date_night`), and attribution-weighted credit backpropagation (`0.9966` held-out NDCG@5 vs. `0.1060` vector baseline). See **[Value Learning Guide](value-learning.html)**.
+- **Multi-Step Agentic Retrieval (`agentic_query()`):** Reaches **91.4% All-5 / 90.2% Cat 1-4** across all 10 LoCoMo conversations (`1,986` QAs, 3-judge panel, `1.94` avg steps).
+- **Living Memory & Governance (`v1.23` to `v1.27`):** Continuous-Time Decaying Signals (`trust`, `salience`, `relevance`, bi-temporal ripple & `min_signal` hard filtering), Semantic Concept Overlays & Self-Auditing Ontologies, batched `source_doc_keys` provenance, and zero-`DELETE` `tombstone_document()`. [Jump to `v1.23` to `v1.29` details](#semantic-concepts-ontology-governance-signals-and-provenance-123-to-127).
+- **28-Tool Zero-Key MCP Server (`post-graph-rag-mcp` `v0.3.0`):** Full MCP parity covering memory, bi-temporal queries, Signals, Concepts, Ontology, Provenance, Tombstoning, Value Learning (`predict_value`, `record_outcome`, `value_calibration_stats`), and PGM (`solve_beliefs`, `most_uncertain_facts`, `source_reliability`). See **[MCP Guide](mcp.html)**.
+
+**[GitHub](https://github.com/crajah/post-graph-rag)** · **[Claude / Gemini / Cursor MCP Guide](mcp.html)** · **[Value Learning](value-learning.html)** · **[Probabilistic Graph Model](pgm.html)** · **[Runnable examples](https://github.com/crajah/post-graph-rag/tree/main/examples)** · **[The paper (arXiv v4)](https://arxiv.org/abs/2608.24921)** · **[post-graph, the layer underneath](https://crajah.github.io/post-graph/)** · Apache 2.0
 
 ---
 
@@ -57,23 +64,28 @@ What sits on top of that substrate is aimed at the two problems above — a temp
 
 To be precise about what is novel here, since the field moves quickly:
 
-| | GraphRAG | LightRAG 1.5.6 | Graphiti / Zep | Mem0 | post-graph-rag |
+| | GraphRAG | LightRAG 1.5.6 | Graphiti / Zep | Mem0 | post-graph-rag (`v1.29`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | Hierarchical community detection + summaries | ✅ | ❌ | ❌ | ❌ | ✅ |
 | Bi-temporal model (validity **and** belief time) | ❌ | ❌ | ✅ | ❌ | ✅ |
 | Supersession from document order + functional predicates | ❌ | ❌ | partial (LLM-dated) | overwrites | ✅ |
 | Controlled predicate vocabulary + negation flag | ❌ | ❌ | ❌ | ❌ | ✅ |
+| Continuous-Time Decaying Signals & source retraction (`v1.25`) | ❌ | ❌ | ❌ | ❌ | ✅ |
+| Semantic Concept DAGs & Self-Auditing Ontology (`v1.23` to `v1.24`) | ❌ | ❌ | ❌ | ❌ | ✅ |
+| Zero-`DELETE` tombstoning & batched provenance (`v1.27`) | ❌ | ❌ | ❌ | ❌ | ✅ |
+| Predicted vs. Actual Value learning & credit backprop (`v1.28`) | ❌ | ❌ | ❌ | ❌ | ✅ |
+| Probabilistic Graph Model: Factor Graphs, Loopy BP, Dawid-Skene (`v1.29`) | ❌ | ❌ | ❌ | ❌ | ✅ |
 | Runs on PostgreSQL + `pgvector` only | ❌ | partial | ❌ | ❌ | ✅ |
 | Transaction spanning graph **and** app tables | ❌ | ❌ | ❌ | ❌ | ✅ |
-| Zero-key MCP server (local Postgres + ONNX) | ❌ | ❌ | ❌ | ❌ | ✅ |
+| Zero-key 28-tool MCP server (embedded Postgres + ONNX) | ❌ | ❌ | ❌ | ❌ | ✅ |
 
-Two of those rows are the reason this library exists.
+Two of the foundational rows are the reason this library exists.
 
-**Supersession from document order** is the one nothing else does. Graphiti is bi-temporal too — that is their contribution and it is a real one — but expressing that a fact ended still depends on the extractor supplying the dates. post-graph-rag infers the arrow from the order documents arrive in, which is the normal condition of real corpora: contract amendments, filing sequences, a conversation history. Thirteen relationships closed across a novel trilogy, from publication order alone, with no date anywhere in the prose.
+**Supersession from document order** is the one nothing else does. Graphiti is bi-temporal too (that is their contribution and it is a real one), but expressing that a fact ended still depends on the extractor supplying the dates. post-graph-rag infers the arrow from the order documents arrive in, which is the normal condition of real corpora: contract amendments, filing sequences, a conversation history. Thirteen relationships closed across a novel trilogy, from publication order alone, with no date anywhere in the prose.
 
 **The controlled predicate vocabulary** is the unglamorous one, and it decides whether you have a graph or a picture of a graph. An LLM asked for relations returns 460 distinct labels across 421 edges. That is readable and unqueryable. Constrained extraction is what makes `WHERE relation_type = 'worked_with'` return rows.
 
-Community summarisation is Microsoft GraphRAG's contribution, adopted here rather than invented. The last two rows are architectural: everything else in this table needs a second datastore, so no transaction can span your knowledge graph and the application data it describes.
+Community summarisation is Microsoft GraphRAG's contribution, adopted here rather than invented. The `v1.23` to `v1.29` rows layer strictly opt-in living-memory, governance, closed-loop value learning, and discrete probabilistic inference onto the exact same PostgreSQL tables (zero schema or query overhead when disabled). And the final storage and MCP rows are architectural: everything else in this table needs a second datastore, so no transaction can span your knowledge graph and the application data it describes.
 
 This article walks through those mechanisms, along with entity resolution and concurrency. Every claim carries the measurement behind it: against LightRAG on identical corpus, model and embeddings, and against Zep's published LongMemEval numbers on the full 500-question set. Where a mechanism was measured and did not pay, that is here too — knowing which levers move a benchmark and which do not is most of the value.
 
@@ -119,6 +131,30 @@ Chat memory is the forgiving register. [ECT-QA](https://arxiv.org/abs/2510.13590
 
 A second judge from a different model family scores the same answers at **0.805**. *Same qualifications as LongMemEval apply, plus two specific to this comparison: their judge model is not available on our router, and their verbatim rubric is truncated in the public HTML so ours reproduces their described categories rather than their text; their figures are on their corpus slice while ours is 78 questions over 6 companies.*
 
+### LoCoMo: full 10-conversation benchmark (`1,986` QAs)
+
+Across all 10 conversations (`272` sessions, all `1,986` official questions across all 5 categories, nothing sampled), evaluated on `google/gemini-3.6-flash` + `gemini-embedding-001` with an independent 3-model majority judge panel (`deepseek-v4.1-flash-1017` `99.0%`, `qwen3.8-flash` `99.0%`, `openai/gpt-oss-120b` `96.6%` agreement; Gemini excluded from its own jury), multi-step `agentic_query()` (`1.94` avg steps) reaches **91.4% All-5** (**90.2% Cat 1 to 4**):
+
+| System / Slice | N | Overall (All 5) | Cat 1 to 4 (Mem0 slice) | Single-Hop | Temporal | Multi-Hop | Adversarial |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **post-graph-rag (`agentic_query`)** · `gemini-3.6-flash` (all 10 convs, 272 sessions) | **1,986** | **91.4%** | **90.2%** | **95.6%** | **87.5%** | **83.7%** | **95.5%** |
+| **post-graph-rag (single-pass)** · `gemini-3.6-flash` (Conv 0 to 7, 217 sessions) | 1,586 | 86.9% | 84.6% | 91.2% | 86.3% | 70.4% | 95.0% |
+| Zep / Graphiti *(published baseline range)* | 1,540 | - | 74.0% to 79.4% | - | - | - | - |
+| Letta *(published baseline)* | 1,540 | - | ~74.0% | - | - | - | - |
+| Mem0 / Mem0-Graph *(published paper baselines)* | 1,540 | - | 66.9% to 68.4% | - | - | - | - |
+| Standard Vector RAG *(published baseline)* | 1,540 | - | 58.0% to 61.0% | - | - | - | - |
+
+*Open-Domain (Cat 3) on `agentic_query()` is `70.8%`. Full harness, judge votes, and checkpoints ship in `evaluation/locomo/`.*
+
+### Closed-loop Value Learning (`v1.28`) and Probabilistic Graph Model (`v1.29`)
+
+Both `v1.28.0` and `v1.29.0` are measured against real PostgreSQL + `pgvector` with zero mocked stores (`tests/test_value_rag.py` and `tests/test_pgm_rag.py`):
+
+| Subsystem | Headline verified numbers |
+| :--- | :--- |
+| **Predicted vs. Actual Value (`v1.28.0`)** · [guide](value-learning.html) | Cold-start `predict_value()` **`5.43 ms`** median (`5.97 ms` p95, **0** LLM / embed calls); 60 closed-loop trials reach **`0.9966`** held-out NDCG@5 vs. `0.1060` vector baseline, Top-3 utility **`+0.8833`** vs. `-0.8567`, MAE **`0.7568 -> 0.2527`** (`p = 6.78e-10`), context separation `+0.4797` (`quick_solo_lunch`) vs. `-0.5214` (`date_night`), `0.0%` tenant leakage. |
+| **Probabilistic Graph Model (`v1.29.0`)** · [guide](pgm.html) | Pure-Python damped Loopy BP (zero NumPy): `< 1e-10` tree/chain exactness vs. brute force, **`11.67 ms`** median (150 vars / 180 factors), **`1.04 s`** (20k vars), **Brier `< 0.05`**, **ECE `< 0.15`**, Dawid-Skene poisoned-source `E[R_d] < 0.35` vs. clean `> 0.60`, `0.0%` future/tenant leakage. |
+
 ---
 ## What you can build with it
 
@@ -146,9 +182,9 @@ answer = await rag.query("What changed since last quarter?")
 
 `createdb`, `CREATE EXTENSION vector`, `pip install post-graph-rag`. That is the whole dependency list — plus any OpenAI-compatible endpoint, including a local one. Don't run PostgreSQL locally? See the [60-second Neon & Supabase quickstart](https://github.com/crajah/post-graph-rag/blob/main/examples/00_neon_supabase_quickstart.md).
 
-### Use in Claude, Gemini CLI, Cursor & MCP (`post-graph-rag-mcp`)
+### Use in Claude, Gemini CLI, Cursor & MCP (`post-graph-rag-mcp` `v0.3.0`, 28 tools)
 
-[`post-graph-rag-mcp`](mcp.html) packages the engine as a Model Context Protocol server (`stdio` and Streamable HTTP) with local ONNX embeddings (`fastembed`) and an optional embedded PostgreSQL 16 + `pgvector` bundle (`[embedded,local-embed]` on Python 3.12) — zero external services and zero sidecar LLM API keys required on the interactive path:
+[`post-graph-rag-mcp`](mcp.html) (`v0.3.0`, 28 tools) packages the full engine (bi-temporal memory, Continuous-Time Signals, Semantic Concepts, Self-Auditing Ontology, Provenance, Tombstoning, Value Learning, and PGM) as a Model Context Protocol server (`stdio` and Streamable HTTP) with local ONNX embeddings (`fastembed`) and an optional embedded PostgreSQL 16 + `pgvector` bundle (`[embedded,local-embed]` on Python 3.12), requiring zero external services and zero sidecar LLM API keys on the interactive path:
 
 ```bash
 # Claude Code (zero-config embedded Postgres + local embeddings)
@@ -836,6 +872,32 @@ Two additional strictly opt-in reasoning layers build directly on `post-graph>=1
 - **Predicted vs. Actual Value Learning (`1.28.0`):** Deterministic zero-LLM 3-factor cold-start predictor (`predict_value()` in 5.43 ms median, combining source earned credit, concept/graph neighborhood credit, and `pgvector` kNN over previously experienced items), immutable PostgreSQL `outcome_events` ledger with scale adapters (`signed`, `unit`, `stars5`), context separation (`quick_solo_lunch` vs. `date_night`), attribution-weighted prediction-error credit backpropagation (`record_outcome()`), and chronological calibration stats (`value_calibration_stats()`). Over 60 closed-loop recommendation trials: held-out **NDCG@5 `0.9966`** vs. `0.1060` vector baseline, Top-3 realized utility **`+0.8833`** vs. `-0.8567`, early-to-late MAE **`0.7568 -> 0.2527`** (`p = 6.78e-10`), and **`0.0%`** tenant leakage. See **[Value Learning Guide](value-learning.html)**.
 - **Probabilistic Graph Model (`1.29.0`):** Pure-Python Discrete Factor Graph compiler and damped Loopy Belief Propagation (zero NumPy required; `< 1e-10` vs. brute-force exactness, 11.67 ms median on 150 vars / 180 factors, 1.04 s on 20,000 vars). Infers Dawid-Skene latent source reliabilities `E[R_d]` without manual trust edits, separates active contradiction (`conflict_score`) from unverified ignorance, compiles Signals (`beta * atanh(clip(s))`) and ontology/concept mutex and implication constraints, enforces bi-temporal zero-leakage safety under `as_of` / `as_believed_at`, and exposes `solve_beliefs()`, `most_uncertain_facts()`, `get_source_reliability()`, and counterfactual `query_conditional()`. Verified **Brier `< 0.05`**, **ECE `< 0.15`**, poisoned-source `E[R_d] < 0.35`, and **`0.0%`** future/tenant leakage. See **[Probabilistic Graph Model Guide](pgm.html)**.
 
+```python
+from post_graph_rag import GraphRAG, QueryParam, RAGConfig
+
+rag = GraphRAG(RAGConfig(
+    enable_signals=True,
+    enable_value_learning=True,
+    enable_pgm=True,
+    functional_predicates={"cfo"},
+))
+await rag.initialize()
+
+# Value Learning (v1.28): cold-start prediction + closed-loop credit backpropagation
+pred = await rag.predict_value("Ramen Nagi", kind="entity", context="quick_solo_lunch")
+receipt = await rag.record_outcome("Ramen Nagi", actual_value=5.0, scale="stars5", context="quick_solo_lunch")
+stats = await rag.value_calibration_stats(context="quick_solo_lunch")
+
+# Probabilistic Graph Model (v1.29): Loopy BP, Dawid-Skene source reliability, counterfactuals
+report = await rag.solve_beliefs(space="default")
+sources = await rag.get_source_reliability(space="default")
+uncertain = await rag.most_uncertain_facts(limit=10, min_conflict=0.3, space="default")
+cf = await rag.query_conditional(
+    "Who is the CFO if the Q3 press release is false?",
+    evidence={"vertex:documents:q3_press_release.txt": "0.1"},
+)
+```
+
 ---
 
 ## Limitations
@@ -882,9 +944,9 @@ python evaluation/temporal_eval.py --corpus evaluation/sec_boeing \
 
 That reports supersessions, validity intervals, dormant entities and as-of retrieval on a corpus whose facts genuinely change. Alongside it: corpus fetching, indexing with configurable models and vocabularies, a graph analysis report covering cross-document resolution and predicate distribution, a realm-diffing tool, the blind A/B judge used to set the retrieval quota, and the LightRAG comparison script. Every table here is reproducible rather than asserted.
 
-The architecture and evaluation methodology are written up at [arXiv:2608.24921](https://arxiv.org/abs/2608.24921). That version covers the design, the extraction-time gates, the temporal model and the LightRAG comparison; a revision adding the LongMemEval and ECT-QA evaluations on this page is in preparation.
+The architecture and evaluation methodology are written up at [arXiv:2608.24921](https://arxiv.org/abs/2608.24921) (v4 covers the core design, extraction-time gates, bi-temporal supersession, the LightRAG comparison, LongMemEval, ECT-QA, and the full 1,986-QA LoCoMo agentic evaluation).
 
-**[GitHub](https://github.com/crajah/post-graph-rag)** · **[PyPI (`post-graph-rag`)](https://pypi.org/project/post-graph-rag/)** · **[PyPI (`post-graph-rag-mcp`)](https://pypi.org/project/post-graph-rag-mcp/)** · **[Claude / Gemini / Cursor MCP Guide](mcp.html)**
+**[GitHub](https://github.com/crajah/post-graph-rag)** · **[PyPI (`post-graph-rag` `v1.29.0`)](https://pypi.org/project/post-graph-rag/)** · **[PyPI (`post-graph-rag-mcp` `v0.3.0`)](https://pypi.org/project/post-graph-rag-mcp/)** · **[MCP Guide](mcp.html)** · **[Value Learning](value-learning.html)** · **[PGM](pgm.html)** · **[post-graph (`v1.22.0`)](https://crajah.github.io/post-graph/)**
 
 Apache 2.0 licensed, built on PostgreSQL and pgvector, with multi-tenant realms, audit tables and append-only history — because a knowledge graph you cannot isolate, roll back or explain is not one you can put into production.
 

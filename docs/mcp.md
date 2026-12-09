@@ -1,14 +1,14 @@
 ---
 layout: default
-title: "Using post-graph-rag with Claude, Gemini CLI, Cursor & MCP"
-description: "Install and use post-graph-rag-mcp in Claude Code, Claude Desktop, Gemini CLI, Cursor, Windsurf, VS Code, and Codex CLI — bi-temporal Graph RAG memory on PostgreSQL + pgvector."
+title: "Using post-graph-rag with Claude, Gemini CLI, Cursor & MCP (v0.3.0)"
+description: "Install and use post-graph-rag-mcp (v0.3.0, 28 tools) in Claude Code, Claude Desktop, Gemini CLI, Cursor, Windsurf, VS Code, and Codex CLI: bi-temporal Graph RAG, Signals, Concepts, Value Learning, and PGM on PostgreSQL + pgvector."
 ---
 
-# Using `post-graph-rag` with Claude, Gemini CLI, Cursor & MCP
+# Using `post-graph-rag` with Claude, Gemini CLI, Cursor & MCP (`v0.3.0`, 28 tools)
 
-### Persistent, bi-temporal Graph RAG memory for AI coding assistants — on PostgreSQL + `pgvector`
+### Persistent, bi-temporal Graph RAG, Signals, Value Learning, and PGM memory for AI coding assistants on PostgreSQL + `pgvector`
 
-**[GitHub](https://github.com/crajah/post-graph-rag)** · **[MCP Package on PyPI](https://pypi.org/project/post-graph-rag-mcp/)** · **[Core Library Write-Up](index.html)** · Apache 2.0
+**[GitHub](https://github.com/crajah/post-graph-rag)** · **[MCP Package on PyPI (`v0.3.0`)](https://pypi.org/project/post-graph-rag-mcp/)** · **[Core Library (`v1.29.0`)](index.html)** · **[Value Learning](value-learning.html)** · **[PGM](pgm.html)** · Apache 2.0
 
 ---
 
