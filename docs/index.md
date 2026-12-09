@@ -24,7 +24,7 @@ claude mcp add post-graph-rag -- uvx --python 3.12 --from "post-graph-rag-mcp[em
 gemini mcp add post-graph-rag uvx -- --python 3.12 --from "post-graph-rag-mcp[embedded,local-embed]" post-graph-rag-mcp
 ```
 
-**As a Python library (`post-graph-rag` v1.27.0):**
+**As a Python library (`post-graph-rag` v1.29.0):**
 
 ```bash
 pip install post-graph-rag
@@ -33,7 +33,7 @@ createdb mydb && psql -d mydb -c "CREATE EXTENSION vector;"
 
 No local Postgres? Use free-tier Neon or Supabase in 60 seconds via the [cloud quickstart](https://github.com/crajah/post-graph-rag/blob/main/examples/00_neon_supabase_quickstart.md). Then point it at any OpenAI-compatible endpoint and run [`examples/02_supersession.py`](https://github.com/crajah/post-graph-rag/tree/main/examples): three filings arrive in order, each naming a different CFO, and you get one current answer with the other two returned as prior holders rather than as competing present-tense facts. It costs a fraction of a cent and takes about a minute.
 
-**[GitHub](https://github.com/crajah/post-graph-rag)** · **[Claude / Gemini / Cursor MCP Guide](mcp.html)** · **[Runnable examples](https://github.com/crajah/post-graph-rag/tree/main/examples)** · **[The paper](https://arxiv.org/abs/2608.24921)** · **[post-graph, the layer underneath](https://github.com/crajah/post-graph)** · Apache 2.0
+**[GitHub](https://github.com/crajah/post-graph-rag)** · **[Claude / Gemini / Cursor MCP Guide](mcp.html)** · **[Value Learning](value-learning.html)** · **[Probabilistic Graph Model](pgm.html)** · **[Runnable examples](https://github.com/crajah/post-graph-rag/tree/main/examples)** · **[The paper](https://arxiv.org/abs/2608.24921)** · **[post-graph, the layer underneath](https://github.com/crajah/post-graph)** · Apache 2.0
 
 ---
 
@@ -158,7 +158,7 @@ claude mcp add post-graph-rag -- uvx --python 3.12 --from "post-graph-rag-mcp[em
 gemini mcp add post-graph-rag uvx -- --python 3.12 --from "post-graph-rag-mcp[embedded,local-embed]" post-graph-rag-mcp
 ```
 
-For **Claude Desktop**, **Cursor**, **Windsurf**, **VS Code** (`.vscode/mcp.json`), **Codex CLI**, external PostgreSQL / Neon / Supabase, shared Docker Compose HTTP deployment, and a full session walkthrough of all **7 MCP tools** (`remember`, `recall`, `recall_as_of`, `trace_history`, `ingest_documents`, `changes_since`, `configure_memory_rules`), **3 resources**, and **3 prompts**, see the **[MCP & AI Client Guide](mcp.html)**.
+For **Claude Desktop**, **Cursor**, **Windsurf**, **VS Code** (`.vscode/mcp.json`), **Codex CLI**, external PostgreSQL / Neon / Supabase, shared Docker Compose HTTP deployment, and a full reference of all **28 MCP tools** (Core Memory, Concepts, Ontology, Signals, Predicted vs. Actual Value, and Probabilistic Graph Model), **6 resources**, and **3 prompts**, see the **[MCP & AI Client Guide](mcp.html)**.
 
 ---
 
@@ -826,6 +826,15 @@ Paired local evaluations on Ollama (`qwen3:8b` + `nomic-embed-text`, `$0.00` API
 | Multi-tenant scale & concurrency (`6` partitions, `150` chunks, `24` concurrent Qs) | N/A | **`14.62 QPS`**, **`0.0%`** cross-realm/space leak, **`100.0%` Recall@5**, **`0.000000`** retraction residual |
 
 The empirical lesson matches our earlier temporal-rendering finding: on smaller readers, **hard filtering (`min_signal`) across both relations and raw document chunks** matters far more than soft reranking alone, because leaving contradicted older passages in the prompt still distracts the answering model.
+
+---
+
+## Predicted vs. Actual Value & Probabilistic Graph Model (`1.28` to `1.29`)
+
+Two additional strictly opt-in reasoning layers build directly on `post-graph>=1.22.0` and Continuous-Time Signals while keeping zero schema changes and zero query overhead when disabled:
+
+- **Predicted vs. Actual Value Learning (`1.28.0`):** Deterministic zero-LLM 3-factor cold-start predictor (`predict_value()` in 5.43 ms median, combining source earned credit, concept/graph neighborhood credit, and `pgvector` kNN over previously experienced items), immutable PostgreSQL `outcome_events` ledger with scale adapters (`signed`, `unit`, `stars5`), context separation (`quick_solo_lunch` vs. `date_night`), attribution-weighted prediction-error credit backpropagation (`record_outcome()`), and chronological calibration stats (`value_calibration_stats()`). Over 60 closed-loop recommendation trials: held-out **NDCG@5 `0.9966`** vs. `0.1060` vector baseline, Top-3 realized utility **`+0.8833`** vs. `-0.8567`, early-to-late MAE **`0.7568 -> 0.2527`** (`p = 6.78e-10`), and **`0.0%`** tenant leakage. See **[Value Learning Guide](value-learning.html)**.
+- **Probabilistic Graph Model (`1.29.0`):** Pure-Python Discrete Factor Graph compiler and damped Loopy Belief Propagation (zero NumPy required; `< 1e-10` vs. brute-force exactness, 11.67 ms median on 150 vars / 180 factors, 1.04 s on 20,000 vars). Infers Dawid-Skene latent source reliabilities `E[R_d]` without manual trust edits, separates active contradiction (`conflict_score`) from unverified ignorance, compiles Signals (`beta * atanh(clip(s))`) and ontology/concept mutex and implication constraints, enforces bi-temporal zero-leakage safety under `as_of` / `as_believed_at`, and exposes `solve_beliefs()`, `most_uncertain_facts()`, `get_source_reliability()`, and counterfactual `query_conditional()`. Verified **Brier `< 0.05`**, **ECE `< 0.15`**, poisoned-source `E[R_d] < 0.35`, and **`0.0%`** future/tenant leakage. See **[Probabilistic Graph Model Guide](pgm.html)**.
 
 ---
 

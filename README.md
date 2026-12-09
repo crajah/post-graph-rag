@@ -12,9 +12,11 @@ Most agent memory stacks are bolted-together museums: a vector DB, a graph DB, a
 
 - **Bi-temporal memory with deterministic supersession:** Later documents automatically close contradicted facts without LLM-dated guesswork, while preserving full `as_of` (valid time) and `as_believed_at` (audit time) history.
 - **Continuous-time Signals:** Entities, relations, concepts, and raw document chunks carry exponentially decaying, bounded (`[-1, 1]`) `trust`, `salience`, `relevance`, or custom signals with bi-temporal, hub-safe ripple propagation and hard `min_signal` filtering.
+- **Predicted vs. Actual Value Learning (`v1.28.0`):** Zero-LLM 3-factor cold-start utility prediction (`V_hat` in 5.4 ms median), immutable PostgreSQL `outcome_events` ledger with scale adapters (`signed`, `unit`, `stars5`), context separation, and attribution-weighted prediction-error credit backpropagation.
+- **Probabilistic Graph Model (`v1.29.0`):** Pure-Python discrete Factor Graphs and damped Loopy Belief Propagation (zero NumPy required) delivering Dawid-Skene latent source reliability (`E[R_d]`), calibrated `posterior_prob` / `entropy_bits` / `conflict_score`, bi-temporal zero-leakage subgraph inference, and counterfactual `query_conditional()`.
 - **Semantic Concept Overlay & Self-Auditing Ontology:** Acyclic concept DAGs (`is_a`, `part_of`), corpus-grounded dossiers, and PostgreSQL-persisted ontology discovery proposing functional predicates, signatures, and slot audits.
 - **Production governance out of the box:** Batched `source_doc_keys` provenance (zero N+1), `UPDATE`-only zero-`DELETE` document tombstoning for least-privilege PostgreSQL roles, cosine similarity scores on retrieval, and strict `realm`/`space` multi-tenancy.
-- **20-second IDE & agent memory:** [`post-graph-rag-mcp`](post-graph-rag-mcp/) ships **22 MCP tools & 6 resources** for Claude Code, Gemini CLI, Cursor, Windsurf, and VS Code with zero sidecar LLM API keys required.
+- **20-second IDE & agent memory:** [`post-graph-rag-mcp`](post-graph-rag-mcp/) ships **28 MCP tools & 6 resources** for Claude Code, Gemini CLI, Cursor, Windsurf, and VS Code with zero sidecar LLM API keys required.
 
 No separate vector store. No graph engine to operate. One database, one backup, and ACID transactions that span your knowledge graph *and* your application tables.
 
@@ -28,12 +30,14 @@ No separate vector store. No graph engine to operate. One database, one backup, 
 | **Bi-temporal (`as_of` valid + `as_believed_at` audit)** | **Yes** | Yes | No | No | No |
 | **Deterministic supersession (doc order + functional predicates)** | **Yes** | Partial (LLM-dated) | Overwrites / flat | No | No |
 | **Continuous-time decaying Signals & hub-safe ripple** | **Yes** | No | No | No | No |
+| **Predicted vs. Actual Value learning & credit assignment** | **Yes** | No | No | No | No |
+| **Probabilistic Graph Model (Factor Graphs, BP, Dawid-Skene)** | **Yes** | No | No | No | No |
 | **Semantic Concept DAG overlay & self-auditing ontology** | **Yes** | No | No | No | No |
 | **Batched provenance & zero-`DELETE` tombstoning** | **Yes** | No | No | No | No |
 | **Controlled predicate vocabulary + negation flag** | **Yes** | No | No | No | No |
 | **Hierarchical community detection & summaries** | **Yes** | No | No | No | Yes |
 | **ACID transactions spanning graph & app tables** | **Yes** | No | No | No | No |
-| **22-tool zero-key MCP server (local Postgres + ONNX)** | **Yes** | No | No | No | No |
+| **28-tool zero-key MCP server (local Postgres + ONNX)** | **Yes** | No | No | No | No |
 | **License** | **Apache 2.0** | Apache 2.0 | Apache 2.0 (OSS subset) | MIT | MIT |
 
 ---
@@ -93,6 +97,8 @@ All 10 conversations (**272 sessions**, all **1,986** official questions, nothin
 | **Signals invariants & cold-start inference** (Wikipedia graph) | `enable_signals=False` | **100%** zero-signal neutrality, **`0.0`** expired/space leak, **`0.000000`** decay error, **76.2%** inference sign accuracy |
 | **Batched provenance & zero-`DELETE` tombstoning** (`v1.27.0`) | `75.0%` stale exposure | **`1.0000`** `source_doc_keys` P/R/F1 (`13/13` entities, `12/12` relations), **`0.0%`** stale leak, **`0`** SQL `DELETE`s, **`0%`** cross-space leak |
 | **Multi-tenant scale & concurrency** (6 partitions, 150 chunks, 24 concurrent Qs) | 2 realms x 3 spaces | **14.62 QPS**, **`0.0%`** cross-realm/space leak, **`100.0%` Recall@5**, monotonic 3-hop ripple, **`0.000000`** retraction residual across 465 vertices |
+| **Predicted vs. Actual Value learning** (`v1.28.0`, 60 closed-loop trials) | `0.1060` vector NDCG@5, `-0.8567` Top-3 utility | **5.43 ms** median cold-start `predict_value` (**0** LLM calls), **`0.9966` NDCG@5**, **`+0.8833` Top-3 utility**, MAE **`0.7568 -> 0.2527`** (`p = 6.78e-10`), **`0.0%`** tenant leak |
+| **Probabilistic Graph Model & Dawid-Skene BP** (`v1.29.0`, zero NumPy) | Uncalibrated cosine / manual trust | **`11.67 ms`** median (150 vars / 180 factors), **`1.04 s`** (20k vars), **`< 1e-10`** tree exactness, **Brier `< 0.05`**, **ECE `< 0.15`**, automatic poisoned-source `E[R_d] < 0.35`, **`0.0%`** future/tenant leak |
 
 ---
 
@@ -127,6 +133,41 @@ await rag.emit_source_signal("05_Boeing_10K_FY2024.txt", "trust", +1.0)
 
 # Retrieval strips stale chunks & relations below min_signal=-0.2 while keeping 100% of audit history intact
 res = await rag.query("What are Boeing's current operational risks?", QueryParam(mode="mix"))
+```
+
+### 🎯 Predicted vs. Actual Value Learning (`v1.28.0`)
+
+Built on `post-graph>=1.21.0`, every entity, concept, relation, or document can track **predicted utility (`V_hat`) vs. realized utility (`V_realized`)** in an append-only PostgreSQL `outcome_events` ledger so agents learn which sources, concepts, and neighborhoods deliver real value per user context. Strictly opt-in (`enable_value_learning=False` default, zero extra tables or queries when off):
+
+- **Zero-LLM 3-factor `predict_value()` (`5.43 ms` median):** Combines source earned credit and trust (`w_source=0.45`), semantic concept and 1-to-2-hop active graph neighborhood credit (`w_concept_graph=0.35`), and `pgvector` kNN over previously experienced items (`w_knn=0.20`) with precision-weighted cold-start-to-realized blending, uncertainty, and attribution breakdown.
+- **Closed-loop `record_outcome()` & credit backpropagation:** Accepts `scale="signed" | "unit" | "stars5"` or implicit outcomes (`acted_on`, `cited`, `re_retrieved`, `dismissed`), appends the immutable prediction error `delta = V_actual - V_hat`, and atomically updates attributing contributors via `value_credit` Signals (`propagate=False`, `exclude_shared_hubs=True`, context-to-baseline `baseline_spillover`).
+- **Context-aware retrieval & calibration stats:** Pass `QueryParam(value_context=..., use_value_ranking=True, min_value=..., include_value_in_context=True)` for value-aware ranking and prompt tags (`[value: predicted=+0.82 (unseen, unc=0.41)]` / `[value: realized=+0.91 (3 visits, pred=+0.78)]`), and track learning curves with `value_calibration_stats()`. See [docs/value-learning.md](docs/value-learning.md).
+
+```python
+rag = GraphRAG(RAGConfig(enable_signals=True, enable_value_learning=True))
+await rag.initialize()
+
+pred = await rag.predict_value("Ramen Nagi", context="quick_solo_lunch")
+receipt = await rag.record_outcome("Ramen Nagi", actual_value=5.0, scale="stars5", context="quick_solo_lunch")
+stats = await rag.value_calibration_stats(context="quick_solo_lunch")
+```
+
+### 🎲 Probabilistic Graph Model (`v1.29.0`)
+
+Built on `post-graph>=1.22.0`, compiles extracted triples, latent source reliabilities (`R_d`), Continuous-Time Signals (`beta * atanh(clip(s))`), functional/exclusive predicate rules, and ontology/concept constraints into a discrete `FactorGraph` solved by pure-Python damped Loopy Belief Propagation (zero NumPy required). Strictly opt-in (`enable_pgm=False` default, zero extra tables or queries when off):
+
+- **Dawid-Skene explaining-away without manual source ratings:** Automatically lowers latent reliability `E[R_d]` for noisy or poisoned sources that contradict corroborated evidence and discounts their uncorroborated claims.
+- **Calibrated posteriors, conflict vs. ignorance separation, & bi-temporal safety:** Attaches `posterior_prob`, Shannon `entropy_bits`, and `conflict_score` to each relation (separating `[p=0.50, HIGH CONFLICT, H=1.00]` from `[p=0.50, unverified]`), with lazy query-time subgraph BP honoring `as_of` / `as_believed_at` with zero future leakage.
+- **Persistence, audit, & counterfactuals:** `solve_beliefs()`, `most_uncertain_facts()`, `get_source_reliability()`, and counterfactual `query_conditional(question, evidence=...)` (plus `QueryParam(use_pgm=True, min_posterior_prob=..., include_beliefs_in_context=True, pgm_evidence=...)`). See [docs/pgm.md](docs/pgm.md).
+
+```python
+rag = GraphRAG(RAGConfig(enable_pgm=True, functional_predicates={"cfo"}))
+await rag.initialize()
+
+report = await rag.solve_beliefs(space="default")
+sources = await rag.get_source_reliability(space="default")
+uncertain = await rag.most_uncertain_facts(limit=10, min_conflict=0.3)
+cf = await rag.query_conditional("Who is CFO if filing A is retracted?", evidence={"vertex:documents:filing_a": "0.1"})
 ```
 
 ### 🧠 Semantic Concept Overlay & Self-Auditing Ontology
@@ -190,7 +231,7 @@ answer = await rag.query("Who is the CFO of Calder Industries?")
 
 ## 🔌 Use in Claude, Gemini CLI, Cursor & VS Code in 20 Seconds (MCP)
 
-[`post-graph-rag-mcp`](post-graph-rag-mcp/) exposes **22 MCP tools & 6 resources** over `stdio` and Streamable HTTP. On the interactive path, your assistant supplies triples and keywords while local ONNX embeddings (`fastembed`) run in-process: **zero sidecar LLM API keys required**.
+[`post-graph-rag-mcp`](post-graph-rag-mcp/) exposes **28 MCP tools & 6 resources** over `stdio` and Streamable HTTP. On the interactive path, your assistant supplies triples and keywords while local ONNX embeddings (`fastembed`) run in-process: **zero sidecar LLM API keys required**.
 
 ### Zero-config local Postgres (bundles PostgreSQL 16.2 + `pgvector` via `pgserver`)
 
@@ -204,14 +245,16 @@ gemini mcp add post-graph-rag uvx -- --python 3.12 --from "post-graph-rag-mcp[em
 
 Already have PostgreSQL, Docker, [Neon, or Supabase](examples/00_neon_supabase_quickstart.md) (Python 3.11-3.14)? Drop `--python 3.12` and pass `-e POSTGRES_URI="postgresql://..."`.
 
-### 22 Built-In MCP Tools at a Glance
+### 28 Built-In MCP Tools at a Glance
 
 | Category | Tools | What They Do |
 | :--- | :--- | :--- |
-| **Core Bi-Temporal Memory (8)** | `remember`, `recall`, `recall_as_of`, `trace_history`, `ingest_documents`, `changes_since`, `configure_memory_rules`, `tombstone_document` | Store/supersede facts, hybrid RRF recall with `include_provenance` & similarity scores, `as_of` / `as_believed_at` audits, bidirectional lineage, idempotent folder sync, and zero-`DELETE` tombstoning. |
+| **Core Bi-Temporal Memory (8)** | `remember`, `recall`, `recall_as_of`, `trace_history`, `ingest_documents`, `changes_since`, `configure_memory_rules`, `tombstone_document` | Store/supersede facts, hybrid RRF recall with `include_provenance`, value/PGM options & similarity scores, `as_of` / `as_believed_at` audits, bidirectional lineage, idempotent folder sync, and zero-`DELETE` tombstoning. |
 | **Semantic Concepts (6)** | `seed_concepts`, `build_concepts`, `list_concepts`, `inspect_concept`, `get_concept_hierarchy`, `ground_to_concept` | Induce/curate acyclic concept DAGs, inspect corpus-grounded dossiers, and ground entities/relations to concepts. |
 | **Self-Auditing Ontology (4)** | `discover_ontology`, `apply_ontology`, `audit_ontology`, `get_ontology` | Propose functional predicates, aliases, signatures, and concept slots; preview supersessions; audit slot/signature gaps. |
 | **Continuous-Time Signals (4)** | `emit_signal`, `clear_signal`, `get_top_by_signal`, `infer_signals` | Emit/clear decaying signals across entities, relations, concepts, documents, and sources (`target_kind="source"`), inspect rankings, and infer cold-start scores. |
+| **Predicted vs. Actual Value (3)** | `predict_value`, `record_outcome`, `value_calibration_stats` | Deterministic zero-LLM 3-factor `V_hat` utility prediction, immutable outcome recording with credit backpropagation, and MAE/RMSE learning-curve inspection. |
+| **Probabilistic Graph Model (3)** | `solve_beliefs`, `most_uncertain_facts`, `source_reliability` | Run damped Loopy BP over the space Factor Graph, inspect highest-entropy/conflict claims, and query inferred latent source reliability `E[R_d]`. |
 
 **[→ Full MCP & AI Client Guide (Claude, Gemini CLI, Cursor, Windsurf, VS Code, Codex, Docker)](docs/mcp.md)** · **[MCP Package README](post-graph-rag-mcp/README.md)**
 
@@ -234,8 +277,8 @@ graph TD
     subgraph LAYERS ["2. Living Memory Layers (One Database)"]
         S --- L1["Base Bi-Temporal Graph<br/>documents · entities · relations · doc_mentions"]
         S --- L2["Semantic Concept Overlay & Ontology<br/>concepts · concept_hierarchy · ontology_specs"]
-        S --- L3["Continuous-Time Signals<br/>decaying [-1, 1] · ripple · signal_specs"]
-        S --- L4["Leiden Communities & Audit Trail<br/>communities · _data · _audit"]
+        S --- L3["Continuous-Time Signals & Value Ledger<br/>decaying [-1, 1] · ripple · outcome_events"]
+        S --- L4["Probabilistic Graph Model & Communities<br/>_pg_pgm_* · BP beliefs · Leiden · _audit"]
     end
 
     subgraph RETRIEVAL ["3. Retrieval & Synthesis"]
@@ -244,11 +287,11 @@ graph TD
         K --> C2[Relation embedding search]
         K --> C3[Lexical / GIN FTS over relations]
         L1 & L2 & L4 --> C1 & C2 & C3
-        C1 & C2 & C3 --> F["RRF fusion + Signal rerank / min_signal filter<br/>+ batched source_doc_keys provenance"]
+        C1 & C2 & C3 --> F["RRF fusion + Signal / Value / PGM BP rerank & filters<br/>+ batched source_doc_keys provenance"]
         L3 --> F
-        F --> G["Temporal filter (as_of · as_believed_at)<br/>+ validity & signal rendering"]
+        F --> G["Temporal filter (as_of · as_believed_at)<br/>+ validity, signal, value & belief rendering"]
         G --> I[LLM]
-        I --> J["Answer + citations + provenance + similarity"]
+        I --> J["Answer + citations + provenance + beliefs + value"]
     end
 ```
 
@@ -263,7 +306,7 @@ A standalone library if you want the property graph without the RAG. It makes Po
 - **Table-per-vertex, table-per-edge:** real foreign keys, real indexes, real constraints, queryable by anything that speaks SQL.
 - **Recursive CTE traversals:** neighbors, paths, and shortest-path with cycle detection executed inside PostgreSQL.
 - **Two levels of tenancy:** `realm` for hard isolation (optionally schema-per-tenant) and `space` for logical sub-grouping.
-- **`pgvector` + continuous-time Signals + audit history:** vector search across live/historical rows, decaying signal propagation, append-only `_data` history, trigger-based `_audit` logging, and promoted JSONB columns.
+- **`pgvector` + Signals + Value Ledger + Factor Graphs:** vector search across live/historical rows, decaying signal propagation, append-only `outcome_events` with credit backpropagation, pure-Python discrete Factor Graphs and damped Loopy BP, append-only `_data` history, trigger-based `_audit` logging, and promoted JSONB columns.
 
 [`pip install post-graph`](https://github.com/crajah/post-graph) · Apache 2.0 · Built on PostgreSQL 16 & 18.
 
@@ -441,6 +484,16 @@ Environment variables are read when `RAGConfig` is constructed, not at import ti
 | `auto_reinforce_salience` | `RAG_AUTO_REINFORCE_SALIENCE` | `0` | Automatically reinforce `salience` on retrieved entities |
 | `auto_demote_superseded_signals` | `RAG_AUTO_DEMOTE_SUPERSEDED_SIGNALS` | `0` | Emit negative signal on superseded edges automatically |
 | `auto_demote_superseded_channel` / `_delta` | `RAG_AUTO_DEMOTE_SUPERSEDED_CHANNEL` / `_DELTA` | `trust` / `-0.75` | Channel and delta used when auto-demoting superseded edges |
+| `enable_value_learning` | `RAG_ENABLE_VALUE_LEARNING` | `0` | Enable opt-in `outcome_events` ledger & Predicted vs. Actual Value layer |
+| `use_value_in_retrieval` | `RAG_USE_VALUE_IN_RETRIEVAL` | `0` | Apply `V_hat` / `V_realized` value modulation during retrieval |
+| `retrieval_value_weight` / `_min_value` | `RAG_RETRIEVAL_VALUE_WEIGHT` / `_MIN_VALUE` | `0.25` / `None` | Value modulation weight (`[0, 1]`) and optional floor (`[-1, 1]`) |
+| `include_value_in_context` | `RAG_INCLUDE_VALUE_IN_CONTEXT` | `0` | Render `[value: ...]` annotations into synthesis prompts |
+| `value_half_life_days` / `_learning_rate` / `_baseline_spillover` | `RAG_VALUE_HALF_LIFE_DAYS` / `_LEARNING_RATE` / `_BASELINE_SPILLOVER` | `180.0` / `0.35` / `0.25` | EWMA decay half-life, credit backpropagation step size, and context-to-baseline spillover |
+| `enable_pgm` | `RAG_ENABLE_PGM` | `0` | Enable opt-in Discrete Factor Graph & Belief Propagation layer |
+| `use_pgm_in_retrieval` | `RAG_USE_PGM_IN_RETRIEVAL` | `0` | Run lazy bi-temporal-safe query-time subgraph BP on retrieval |
+| `include_beliefs_in_context` | `RAG_INCLUDE_BELIEFS_IN_CONTEXT` | `0` | Render `[p=..., low conflict / HIGH CONFLICT / unverified]` prompt tags |
+| `pgm_min_posterior` | `RAG_PGM_MIN_POSTERIOR` | `None` | Optional posterior probability floor in `[0, 1]` when PGM is active |
+| `pgm_mutex_epsilon` / `_damping` / `_max_iter` | `RAG_PGM_MUTEX_EPSILON` / `_DAMPING` / `_MAX_ITER` | `0.01` / `0.5` / `30` | Soft mutex penalty, BP message damping, and max iterations |
 | `use_concepts` | `RAG_USE_CONCEPTS` | `0` | Enable Semantic Concept Overlay retrieval |
 | `functional_predicates` | `RAG_FUNCTIONAL_PREDICATES` | `set()` | Single-valued predicates per subject |
 | `exclusive_predicate_groups` | - | `[]` | Mutually exclusive predicate sets per `(subject, object)` |
@@ -467,7 +520,9 @@ Environment variables are read when `RAGConfig` is constructed, not at import ti
 - **Bi-temporal & governance:** `retract_relations(...)`, `active_relations_for_entities(...)`, `set_functional_predicates(...)`, `changes_since(watermark)`, `watermark()`, `document_stats()` / `documents_stats()` / `document_graph()` / `sweep_orphaned_relations()`, `apply_retention()` / `restore_archived()`.
 - **Concepts & ontology:** `seed_concepts(...)`, `build_concepts(...)`, `discover_ontology(...)`, `apply_ontology(...)`, `audit_ontology(...)`.
 - **Signals:** `register_signal_spec(...)`, `save_signal_spec(...)`, `get_signal_spec(...)`, `emit_entity_signal(...)`, `emit_relation_signal(...)`, `emit_concept_signal(...)`, `emit_document_signal(...)`, `emit_source_signal(..., exclude_shared_hubs=...)`, `clear_*_signal(...)`, `get_top_*_by_signal(...)`, `infer_entity_signal(...)`, `infer_relation_signal(...)`.
-- **Key `QueryParam` fields:** `mode` (`mix` | `local` | `global` | `hybrid` | `naive` | `bypass`), `top_k`, `as_of`, `as_believed_at`, `include_superseded`, `include_provenance`, `max_hops`, `direction` (`out` | `in` | `both`), `use_concepts`, `signal_channel`, `signal_weight`, `min_signal`, `include_signals_in_context`, `community_level`, `subqueries`, `stream`, `only_need_context`, `space`, `hl_keywords`, `ll_keywords`.
+- **Predicted vs. Actual Value (`v1.28.0`):** `predict_value(target, kind="entity", context=...)`, `record_outcome(target, actual_value, scale="signed"|"unit"|"stars5", context=..., backpropagate=True, exclude_shared_hubs=True)`, `get_outcome_history(...)`, `value_calibration_stats(...)`.
+- **Probabilistic Graph Model (`v1.29.0`):** `solve_beliefs(space=..., evidence=...)`, `most_uncertain_facts(limit=20, min_conflict=...)`, `get_source_reliability(doc_key=..., space=...)`, `query_conditional(question, evidence=..., param=...)`.
+- **Key `QueryParam` fields:** `mode` (`mix` | `local` | `global` | `hybrid` | `naive` | `bypass`), `top_k`, `as_of`, `as_believed_at`, `include_superseded`, `include_provenance`, `max_hops`, `direction` (`out` | `in` | `both`), `use_concepts`, `signal_channel`, `signal_weight`, `min_signal`, `include_signals_in_context`, `use_value_ranking`, `value_context`, `value_weight`, `min_value`, `include_value_in_context`, `use_pgm`, `min_posterior_prob`, `include_beliefs_in_context`, `pgm_evidence`, `community_level`, `subqueries`, `stream`, `only_need_context`, `space`, `hl_keywords`, `ll_keywords`.
 - **Errors (`RAGError` hierarchy):** `SchemaError`, `EmbeddingError`, `LLMError`, `ExtractionError`.
 
 </details>
@@ -483,6 +538,8 @@ Environment variables are read when `RAGConfig` is constructed, not at import ti
 | `concepts` | Vertex Table | `id`, `payload`, `embedding`, `signals`* | Semantic concept overlay nodes (`depth`, `origin`, `kind`, `dirty`) |
 | `ontology_specs` | Vertex Table | `id`, `payload` | Versioned ontology rules, signatures, slots, and audit history |
 | `signal_specs`* | Registry Table | `name`, `spec` (`jsonb`) | Persisted custom `SignalSpec` channel definitions |
+| `outcome_events`† | Ledger Table | `outcome_id`, `target_table`, `target_id`, `context`, `predicted_value`, `actual_value`, `prediction_error`, `attribution` | Opt-in append-only Predicted vs. Actual Value outcome ledger |
+| `_pg_pgm_variables` / `_pg_pgm_factors` / `_pg_pgm_beliefs`‡ | PGM Tables | `var_id`, `factor_id`, `probs`, `expected_value`, `entropy_bits`, `conflict_score` | Opt-in Discrete Factor Graph definitions and converged BP marginals |
 | `realm_metadata` | Vertex Table | `id`, `payload` | Realm metadata including `(embedding_model, embedding_dim)` fingerprint |
 | `relations` | Edge Table | `from_id`, `to_id`, `relation_type`, `payload`, `embedding`, `signals`* | Directed triples with bi-temporal & supersession stamps |
 | `doc_mentions` | Edge Table | `from_id`, `to_id`, `relation_type` | Chunk-to-entity provenance edges (also traversed by document ripples) |
@@ -491,7 +548,7 @@ Environment variables are read when `RAGConfig` is constructed, not at import ti
 | `entity_concepts` / `relation_concepts` / `community_concepts` | Edge Tables | `from_id`, `to_id`, `relation_type`, `signals`* | Multi-layer grounding edges attaching graph layers to concepts |
 | `{table}_audit` / `{table}_data` | Audit / History | `audit_id`, `action`, `changed_by`, `changed_at` | Automatic shadow audit log and append-only historical payloads |
 
-*\* `signals` JSONB columns and `signal_specs` are provisioned only when `RAGConfig(enable_signals=True)`.*
+*\* `signals` JSONB columns and `signal_specs` are provisioned only when `RAGConfig(enable_signals=True)`. † `outcome_events` is provisioned only when `RAGConfig(enable_value_learning=True)`. ‡ `_pg_pgm_*` tables are provisioned only when `RAGConfig(enable_pgm=True)`.*
 
 </details>
 
@@ -506,7 +563,7 @@ POSTGRES_TEST_URI="postgresql://localhost:5432/postgres" pytest tests/
 POSTGRES_TEST_URI="postgresql://localhost:5432/postgres" pytest post-graph-rag-mcp/tests/
 ```
 
-Every test uses an in-process fake LLM against real PostgreSQL with `pgvector` (**731 tests passing**, free, offline, and deterministic). See [CONTRIBUTING.md](CONTRIBUTING.md) and [`good first issue`](https://github.com/crajah/post-graph-rag/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
+Every test uses an in-process fake LLM against real PostgreSQL with `pgvector` (**750+ tests passing** across core and MCP, free, offline, and deterministic). See [CONTRIBUTING.md](CONTRIBUTING.md) and [`good first issue`](https://github.com/crajah/post-graph-rag/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
 
 ## 📄 License
 
