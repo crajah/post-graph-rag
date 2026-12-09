@@ -3,6 +3,29 @@
 Releases before 1.13.0 are recorded in the git history and in the GitHub
 releases page; this file starts where the first entry was written.
 
+## 1.28.0
+
+### Added
+
+- **Opt-in Predicted vs. Actual Value layer (`crajah/post-graph-rag#21`, `crajah/post-graph-rag#22`):**
+  added `GraphRAG.predict_value()`, `GraphRAG.record_outcome()`, `GraphRAG.get_outcome_history()`,
+  and `GraphRAG.value_calibration_stats()` backed by the immutable `post-graph` outcome ledger.
+  `predict_value()` runs deterministically with zero LLM calls and zero embedding calls, combining
+  source earned credit and trust, concept and 1-to-2-hop active graph neighborhood credit, and
+  `pgvector` kNN over previously realized items with precision-weighted cold-start blending,
+  context separation, uncertainty estimates, and human-readable attribution.
+- **Opt-in value-aware retrieval and MCP tools:** added `QueryParam` and `RAGConfig` flags
+  (`enable_value_learning`, `use_value_ranking` / `use_value_in_retrieval`, `value_context`,
+  `value_weight` / `retrieval_value_weight`, `min_value` / `retrieval_min_value`,
+  `include_value_in_context`, all defaulting to `False` or `None` so existing deployments see
+  zero extra tables or queries), plus MCP tools `predict_value`, `record_outcome`, and
+  `value_calibration_stats` and `recall` value parameters.
+- **Multi-step agentic retrieval (`GraphRAG.agentic_query()`):** iterative search-loop retrieval
+  over the bi-temporal knowledge graph, achieving 91.4% All-5 (90.2% Cat 1-4) on the full
+  1,986-QA LoCoMo benchmark with a 3-judge panel.
+- **Upgraded `post-graph` dependency floor to `>=1.21.0`** for the opt-in outcome value ledger,
+  EWMA realized value, and prediction-error credit backpropagation APIs.
+
 ## 1.27.0
 
 ### Added
