@@ -171,3 +171,52 @@ jobs:
           packages-dir: post-graph-rag-mcp/dist/
           password: ${{ secrets.PYPI_API_TOKEN }}
           skip-existing: true
+
+  publish-mcp-registry:
+    name: Publish post-graph-rag-mcp to Official MCP Registry
+    needs: [test-mcp, publish-mcp]
+    if: >-
+      always() &&
+      needs.test-mcp.result == 'success' &&
+      (needs.publish-mcp.result == 'success' || needs.publish-mcp.result == 'skipped') &&
+      (startsWith(github.ref, 'refs/tags/mcp-v') || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sync server.json version on tag release
+        if: startsWith(github.ref, 'refs/tags/mcp-v')
+        run: |
+          TAG_NAME="${GITHUB_REF#refs/tags/}"
+          export VERSION="${TAG_NAME#mcp-v}"
+          python3 -c "
+          import json, os
+          ver = os.environ['VERSION']
+          with open('post-graph-rag-mcp/server.json', 'r', encoding='utf-8') as f:
+              manifest = json.load(f)
+          manifest['version'] = ver
+          for pkg in manifest.get('packages', []):
+              pkg['version'] = ver
+          with open('post-graph-rag-mcp/server.json', 'w', encoding='utf-8') as f:
+              json.dump(manifest, f, indent=2)
+              f.write('\n')
+          "
+
+      - name: Install mcp-publisher CLI
+        run: |
+          curl -sSL "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.23/mcp-publisher_linux_amd64.tar.gz" | tar -xz mcp-publisher
+          chmod +x mcp-publisher
+          sudo mv mcp-publisher /usr/local/bin/mcp-publisher
+          mcp-publisher --version
+
+      - name: Validate and publish to Official MCP Registry via GitHub OIDC
+        working-directory: post-graph-rag-mcp
+        run: |
+          mcp-publisher validate server.json
+          mcp-publisher login github-oidc
+          mcp-publisher publish
