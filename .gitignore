@@ -231,6 +231,9 @@ evaluation/sec_boeing/
 # Local agent/session state
 .claude/
 
+# Local DevRel growth & approval-queue engine (contains local .env credentials)
+tools/devrel/
+
 # LongMemEval dataset (15MB, fetched by evaluation/longmemeval/fetch.sh)
 evaluation/longmemeval/*.json
 
