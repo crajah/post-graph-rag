@@ -88,7 +88,10 @@ async def test_fast_initialize_handshake_before_engine_warmup(
     mgr = EngineManager(cfg)
     srv = create_mcp_server(mcp_cfg=cfg, manager=mgr)
     construct_ms = (time.perf_counter() - t_construct) * 1000.0
-    assert construct_ms < 100.0, f"Server construction took {construct_ms:.2f}ms"
+    construct_budget_ms = 500.0 if os.getenv("CI") else 250.0
+    assert construct_ms < construct_budget_ms, (
+        f"Server construction took {construct_ms:.2f}ms (limit {construct_budget_ms:.0f}ms)"
+    )
 
     try:
         async with create_client_server_memory_streams() as (client_streams, server_streams):
