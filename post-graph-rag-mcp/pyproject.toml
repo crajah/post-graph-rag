@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "post-graph-rag-mcp"
-version = "0.2.0"
+version = "0.3.0"
 description = "Bi-temporal knowledge graph memory MCP server powered by post-graph-rag and PostgreSQL + pgvector."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -36,7 +36,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
-    "post-graph-rag>=1.28.0",
+    "post-graph-rag>=1.29.0",
     "mcp>=1.9.0,<2.0.0",
     "pydantic>=2.0.0",
 ]
