@@ -219,6 +219,16 @@ def _format_mcp_relation(rel: dict[str, Any]) -> dict[str, Any]:
         out["signals"] = dict(rel["signals"])
     if "value" in rel:
         out["value"] = dict(rel["value"])
+    if "posterior_prob" in rel:
+        out["posterior_prob"] = float(rel["posterior_prob"])
+    if "entropy_bits" in rel:
+        out["entropy_bits"] = float(rel["entropy_bits"])
+    if "conflict_score" in rel:
+        out["conflict_score"] = float(rel["conflict_score"])
+    if "source_reliabilities" in rel:
+        out["source_reliabilities"] = dict(rel["source_reliabilities"])
+    if "pgm_var_id" in rel:
+        out["pgm_var_id"] = str(rel["pgm_var_id"])
     return out
 
 
@@ -553,6 +563,9 @@ def create_mcp_server(
         use_value_ranking: bool | None = None,
         min_value: float | None = None,
         include_value_in_context: bool | None = None,
+        use_pgm: bool = False,
+        min_posterior_prob: float | None = None,
+        include_beliefs_in_context: bool = False,
     ) -> dict[str, Any]:
         """Retrieve current truth from the knowledge graph (superseded relations excluded).
 
@@ -564,6 +577,9 @@ def create_mcp_server(
         entities and relationships (defaults to ``RAG_INCLUDE_PROVENANCE``, which is False).
         Optional value parameters (``value_context``, ``use_value_ranking``, ``min_value``,
         ``include_value_in_context``) enable value-aware ranking, filtering, and tags.
+        Set ``use_pgm=True`` to run lazy query-time subgraph Belief Propagation and attach
+        calibrated ``posterior_prob``, ``entropy_bits``, ``conflict_score``, and
+        ``source_reliabilities`` to each relationship.
         """
         if synthesize and not cfg.autonomous_llm_enabled:
             raise ValueError(
@@ -596,6 +612,9 @@ def create_mcp_server(
             use_value_ranking=use_value_ranking,
             min_value=min_value,
             include_value_in_context=include_value_in_context,
+            use_pgm=use_pgm,
+            min_posterior_prob=min_posterior_prob,
+            include_beliefs_in_context=include_beliefs_in_context,
         )
 
         data_res = await rag.query_data(question, param=param)
@@ -628,6 +647,9 @@ def create_mcp_server(
         space: str | None = None,
         use_concepts: bool = False,
         include_provenance: bool | None = None,
+        use_pgm: bool = False,
+        min_posterior_prob: float | None = None,
+        include_beliefs_in_context: bool = False,
     ) -> dict[str, Any]:
         """Bi-temporal time-travel & audit query over valid time and/or belief time.
 
@@ -637,7 +659,8 @@ def create_mcp_server(
         When ``use_concepts=True``, concepts act strictly as a temporal-safe semantic bridge
         with current-state dossiers suppressed. Set ``include_provenance=True`` to attach
         batched ``source_doc_keys`` to returned entities and relationships (defaults to
-        ``RAG_INCLUDE_PROVENANCE``).
+        ``RAG_INCLUDE_PROVENANCE``). Set ``use_pgm=True`` to run temporally filtered
+        subgraph Belief Propagation without incorporating future sources or mutex competitors.
         """
         norm_as_of = as_of.strip() if (as_of and as_of.strip()) else None
         norm_believed = _normalize_iso_instant(as_believed_at)
@@ -666,6 +689,9 @@ def create_mcp_server(
             space=target_space,
             use_concepts=use_concepts,
             include_provenance=include_provenance,
+            use_pgm=use_pgm,
+            min_posterior_prob=min_posterior_prob,
+            include_beliefs_in_context=include_beliefs_in_context,
         )
 
         data_res = await rag.query_data(question, param=param)
@@ -1657,6 +1683,89 @@ def create_mcp_server(
             space=target_space,
         )
         return stats.to_dict()
+    # ---------------------------------------- Probabilistic Graph Model tools
+
+    @mcp.tool(
+        name="solve_beliefs",
+        description=(
+            "Compile the space Factor Graph (triples, latent source reliabilities, "
+            "functional/exclusive mutex constraints, and live Signals), run damped "
+            "Loopy Belief Propagation, and persist converged marginals in PostgreSQL."
+        ),
+    )
+    async def solve_beliefs(
+        space: str | None = None,
+        evidence: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Solve and persist full-space PGM beliefs (requires RAG_ENABLE_PGM=1)."""
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        report = await rag.solve_beliefs(space=target_space, evidence=evidence)
+        return {
+            "space": target_space,
+            "converged": report.converged,
+            "iterations": report.iterations,
+            "max_delta": round(float(report.max_delta), 8),
+            "elapsed_ms": round(float(report.elapsed_ms), 3),
+            "num_variables": report.num_variables,
+            "num_factors": report.num_factors,
+            "exact_components": report.exact_components,
+            "loopy_components": report.loopy_components,
+        }
+
+    @mcp.tool(
+        name="most_uncertain_facts",
+        description=(
+            "List the highest-entropy and highest-conflict persisted factual claims "
+            "for human verification or conflict adjudication."
+        ),
+    )
+    async def most_uncertain_facts(
+        limit: int = 20,
+        space: str | None = None,
+        min_conflict: float | None = None,
+    ) -> dict[str, Any]:
+        """Return top uncertain or conflicting facts persisted by ``solve_beliefs``."""
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        facts = await rag.most_uncertain_facts(
+            limit=max(1, limit),
+            space=target_space,
+            min_conflict=min_conflict,
+        )
+        return {
+            "space": target_space,
+            "count": len(facts),
+            "facts": facts,
+        }
+
+    @mcp.tool(
+        name="source_reliability",
+        description=(
+            "Inspect inferred latent reliability E[R_d] and uncertainty for one "
+            "source document (by doc_key) or all sources in the space."
+        ),
+    )
+    async def source_reliability(
+        doc_key: str | None = None,
+        space: str | None = None,
+    ) -> dict[str, Any]:
+        """Return inferred latent source reliability from persisted PGM beliefs."""
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        res = await rag.get_source_reliability(doc_key=doc_key, space=target_space)
+        if doc_key is not None:
+            return {
+                "space": target_space,
+                "doc_key": doc_key,
+                "source": res,
+            }
+        sources = list(res) if isinstance(res, list) else []
+        return {
+            "space": target_space,
+            "count": len(sources),
+            "sources": sources,
+        }
 
     # --------------------------------------------------------------- resources
 

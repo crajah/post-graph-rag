@@ -40,6 +40,16 @@ from post_graph_rag.models import (
     document_key,
 )
 from post_graph_rag.ontology import OntologyApplier, OntologyAuditor, OntologyDiscoverer
+from post_graph_rag.pgm import (
+    CompiledRAGFactorGraph,
+    SolveReport,
+    compile_rag_factor_graph,
+    format_belief_tag,
+    parse_source_doc_key,
+    resolve_evidence_map,
+    solve_factor_graph,
+    source_var_id,
+)
 from post_graph_rag.reporting import CommunityReporter, report_to_text
 from post_graph_rag.signals import (
     InferredSignal,
@@ -2429,6 +2439,25 @@ class GraphRAG:
                 cp = con_val_map.get(cid)
                 if cp is not None:
                     c["value"] = cp.to_summary_dict()
+        # Opt-in lazy query-time subgraph Belief Propagation.
+        # Completely bypassed (zero extra queries, identical output) unless opted in.
+        use_pgm_effective = (
+            bool(p.use_pgm)
+            if p.use_pgm is not None
+            else bool(
+                (self.config.enable_pgm and self.config.use_pgm_in_retrieval)
+                or p.min_posterior_prob is not None
+                or p.pgm_evidence
+            )
+        )
+        pgm_meta: Optional[Dict[str, Any]] = None
+        if use_pgm_effective:
+            pgm_meta = await self._apply_query_time_pgm(
+                graph_triples,
+                p=p,
+                target_space=target_space,
+                now=sig_now,
+            )
 
         formatted_chunks = []
         for v, _dist in similar_docs:
@@ -2481,6 +2510,23 @@ class GraphRAG:
                                if c.get("community_id") is not None],
                 space=p.space)
 
+        metadata_out: Dict[str, Any] = {
+            "query_mode": mode,
+            "keywords": {
+                "high_level": p.hl_keywords,
+                "low_level": p.ll_keywords
+            },
+            "processing_info": {
+                "total_entities_found": len(similar_entities),
+                "total_relations_found": len(graph_triples),
+                "final_chunks_count": len(similar_docs),
+                "communities_found": len(communities),
+                "concepts_found": len(concepts_data),
+            }
+        }
+        if pgm_meta is not None:
+            metadata_out["pgm"] = pgm_meta
+
         return {
             "status": "success",
             "message": "Query data retrieved successfully",
@@ -2492,20 +2538,7 @@ class GraphRAG:
                 "communities": communities,
                 "concepts": concepts_data,
             },
-            "metadata": {
-                "query_mode": mode,
-                "keywords": {
-                    "high_level": p.hl_keywords,
-                    "low_level": p.ll_keywords
-                },
-                "processing_info": {
-                    "total_entities_found": len(similar_entities),
-                    "total_relations_found": len(graph_triples),
-                    "final_chunks_count": len(similar_docs),
-                    "communities_found": len(communities),
-                    "concepts_found": len(concepts_data),
-                }
-            }
+            "metadata": metadata_out,
         }
 
     async def _retrieve_concepts(
@@ -3239,10 +3272,28 @@ class GraphRAG:
                 return f" [until {vt}]"
             return ""
 
+        include_beliefs_ctx = (
+            p.include_beliefs_in_context
+            if p.include_beliefs_in_context is not None
+            else self.config.include_beliefs_in_context
+        )
+
+        def _belief_tag(r: Dict[str, Any]) -> str:
+            if not include_beliefs_ctx or r.get("posterior_prob") is None:
+                return ""
+            sr = r.get("source_reliabilities")
+            num_src = len(sr) if isinstance(sr, dict) else None
+            return format_belief_tag(
+                r.get("posterior_prob"),
+                r.get("entropy_bits"),
+                r.get("conflict_score"),
+                num_sources=num_src,
+            )
+
         triple_passages = [
             f"- ({r['src_id']}) --[{'NOT ' if r.get('negated') else ''}{r['relation_type']}"
             f" (weight={r['weight']})]--> ({r['tgt_id']}){_validity(r)}"
-            f"{format_signal_tag(r.get('signals'))}{format_value_tag(r.get('value'))}: {r['description']}"
+            f"{format_signal_tag(r.get('signals'))}{format_value_tag(r.get('value'))}{_belief_tag(r)}: {r['description']}"
             for r in data["relationships"]
         ]
 
@@ -4569,3 +4620,474 @@ Reference Document List:
             window_days=window_days,
             now=now,
         )
+    # ---------------------------------------- opt-in Probabilistic Graph Model
+
+    def _edge_passes_temporal_for_pgm(self, edge: Edge, p: QueryParam) -> bool:
+        """Apply exact bi-temporal (as_of, as_believed_at, supersession, dormancy) checks."""
+        payload = edge.payload if isinstance(edge.payload, dict) else {}
+        if payload.get("dormant_since"):
+            return False
+        include_superseded = (
+            p.include_superseded
+            if p.include_superseded is not None
+            else self.config.include_superseded
+        )
+        valid_from = payload.get("valid_from")
+        valid_to = payload.get("valid_to")
+        t_created = payload.get("t_created")
+        t_expired = payload.get("t_expired")
+        superseded_by = payload.get("superseded_by")
+
+        if p.as_believed_at:
+            if p.as_of and not _valid_at(valid_from, valid_to, p.as_of):
+                return False
+            if include_superseded:
+                if t_created and t_created > p.as_believed_at:
+                    return False
+            else:
+                if superseded_by and t_expired is None:
+                    return False
+                if not _known_at(t_created, t_expired, p.as_believed_at):
+                    return False
+            return True
+        if p.as_of:
+            if not _valid_at(valid_from, valid_to, p.as_of):
+                return False
+            if superseded_by and not include_superseded:
+                has_stated_validity = valid_from is not None or valid_to is not None
+                if not has_stated_validity:
+                    return False
+            return True
+        if superseded_by and not include_superseded:
+            return False
+        return True
+
+    async def _collect_pgm_sources_and_signals(
+        self,
+        edges: Sequence[Edge],
+        *,
+        doc_vertices_map: Optional[Dict[str, Vertex]] = None,
+        space: Optional[str] = None,
+        as_believed_at: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> Tuple[Dict[str, List[str]], Dict[str, float], Dict[str, float]]:
+        """Resolve bi-temporally safe ``edge_doc_keys`` and live ``trust(t)`` signals."""
+        cutoff = _parse_instant(as_believed_at) if as_believed_at else None
+        sig_now = now or datetime.now(timezone.utc)
+        enable_sig = bool(self.config.enable_signals)
+
+        chunk_ids_needed: Set[str] = set()
+        for e in edges:
+            payload = e.payload if isinstance(e.payload, dict) else {}
+            for src in payload.get("sources") or ():
+                if src is not None:
+                    chunk_ids_needed.add(str(src))
+
+        if doc_vertices_map is None:
+            docs_list = (
+                await self.store.get_documents_by_ids_for_pgm(
+                    list(chunk_ids_needed),
+                    space=space,
+                )
+                if chunk_ids_needed
+                else []
+            )
+            doc_by_id: Dict[str, Vertex] = {str(v.id): v for v in docs_list}
+        else:
+            doc_by_id = doc_vertices_map
+
+        # Filter active, non-tombstoned, temporally-known source chunks and compute doc trust.
+        valid_chunk_to_doc_key: Dict[str, str] = {}
+        doc_trust_accum: Dict[str, List[float]] = {}
+        for cid, doc_v in doc_by_id.items():
+            payload = doc_v.payload if isinstance(doc_v.payload, dict) else {}
+            if payload.get("tombstoned_at") or payload.get("tombstoned"):
+                continue
+            if cutoff is not None and not _created_at_or_before(doc_v, cutoff):
+                continue
+            dk = payload.get("doc_key")
+            if not dk:
+                continue
+            dk_str = str(dk)
+            valid_chunk_to_doc_key[cid] = dk_str
+            if enable_sig and doc_v.signals and "trust" in doc_v.signals:
+                val = evaluate_signal_channel(doc_v.signals, "trust", now=sig_now).value
+                if abs(val) > 1e-6:
+                    doc_trust_accum.setdefault(dk_str, []).append(val)
+
+        doc_trust_signals: Dict[str, float] = {
+            dk: (sum(vals) / len(vals)) for dk, vals in doc_trust_accum.items() if vals
+        }
+
+        edge_doc_keys: Dict[str, List[str]] = {}
+        edge_trust_signals: Dict[str, float] = {}
+        for e in edges:
+            eid = str(e.id)
+            payload = e.payload if isinstance(e.payload, dict) else {}
+            dks: Set[str] = set()
+            for src in payload.get("sources") or ():
+                dk = valid_chunk_to_doc_key.get(str(src))
+                if dk:
+                    dks.add(dk)
+            edge_doc_keys[eid] = sorted(dks)
+            if enable_sig and e.signals and "trust" in e.signals:
+                ev = evaluate_signal_channel(e.signals, "trust", now=sig_now).value
+                if abs(ev) > 1e-6:
+                    edge_trust_signals[eid] = ev
+
+        return edge_doc_keys, doc_trust_signals, edge_trust_signals
+
+    async def _load_pgm_ontology_and_concepts(
+        self,
+        *,
+        target_space: str,
+        entity_ids: Optional[Sequence[str]],
+        include_concepts: bool,
+    ) -> Tuple[Optional[OntologySpec], List[Edge], List[Edge], List[Edge], Dict[str, str]]:
+        """Load persisted OntologySpec and optional concept hierarchy/disjointness edges."""
+        try:
+            onto = await self.store.get_ontology_spec(space=target_space)
+        except Exception:
+            onto = None
+
+        if not include_concepts:
+            return onto, [], [], [], {}
+
+        try:
+            hier = await self.store.get_concept_hierarchy_edges(space=target_space)
+            assoc = await self.store.get_concept_association_edges(space=target_space)
+            ground = await self.store.get_entity_concept_edges_for_pgm(
+                entity_ids=entity_ids,
+                space=target_space,
+            )
+            concepts = await self.store.list_concepts(space=target_space)
+            name_to_id: Dict[str, str] = {}
+            for c in concepts:
+                if c.id is None:
+                    continue
+                cname = (c.payload or {}).get("name") if hasattr(c, "payload") else getattr(c, "name", None)
+                if cname:
+                    name_to_id[str(cname)] = str(c.id)
+            return onto, hier, assoc, ground, name_to_id
+        except Exception:
+            return onto, [], [], [], {}
+
+    async def _apply_query_time_pgm(
+        self,
+        graph_triples: List[Dict[str, Any]],
+        *,
+        p: QueryParam,
+        target_space: str,
+        now: datetime,
+    ) -> Dict[str, Any]:
+        """Run lazy bi-temporal-safe query-time subgraph BP and attach belief fields."""
+        if not graph_triples:
+            return {
+                "converged": True,
+                "iterations": 0,
+                "max_delta": 0.0,
+                "elapsed_ms": 0.0,
+                "num_variables": 0,
+                "num_factors": 0,
+                "source_reliabilities": {},
+            }
+
+        retrieved_eids: List[str] = []
+        retrieved_eid_set: Set[str] = set()
+        subject_ids: List[str] = []
+        seen_subjs: Set[str] = set()
+        for tr in graph_triples:
+            if tr.get("edge_id") is not None:
+                eid = str(tr["edge_id"])
+                if eid not in retrieved_eid_set:
+                    retrieved_eid_set.add(eid)
+                    retrieved_eids.append(eid)
+            if tr.get("src_key") is not None:
+                sk = str(tr["src_key"])
+                if sk not in seen_subjs:
+                    seen_subjs.add(sk)
+                    subject_ids.append(sk)
+
+        # Fetch outgoing edges on retrieved subjects in one indexed batch query to
+        # capture competing functional mutex siblings, exclusive-group competitors,
+        # opposite-polarity assertions, and source-linked claims on those subjects.
+        subj_edges = (
+            await self.store.get_edges_for_subjects(
+                subject_ids,
+                space=target_space,
+                limit=200,
+            )
+            if subject_ids
+            else []
+        )
+        edge_by_id: Dict[str, Edge] = {str(e.id): e for e in subj_edges}
+        missing_eids = [eid for eid in retrieved_eids if eid not in edge_by_id]
+        if missing_eids:
+            extra_edges = await self.store.get_edges_by_ids_for_pgm(
+                missing_eids,
+                space=target_space,
+            )
+            for e in extra_edges:
+                edge_by_id[str(e.id)] = e
+
+        # Enforce strict bi-temporal safety on every edge entering the subgraph.
+        candidate_edges: List[Edge] = []
+        for eid in retrieved_eids:
+            e = edge_by_id.get(eid)
+            if e is not None and self._edge_passes_temporal_for_pgm(e, p):
+                candidate_edges.append(e)
+        cand_set = {str(e.id) for e in candidate_edges}
+
+        # Cap total subgraph size (<= 120 edges) to keep query-time BP well under 15 ms.
+        for e in subj_edges:
+            if len(candidate_edges) >= 120:
+                break
+            eid = str(e.id)
+            if eid in cand_set:
+                continue
+            if self._edge_passes_temporal_for_pgm(e, p):
+                candidate_edges.append(e)
+                cand_set.add(eid)
+
+        edge_doc_keys, doc_trust_signals, edge_trust_signals = (
+            await self._collect_pgm_sources_and_signals(
+                candidate_edges,
+                space=target_space,
+                as_believed_at=p.as_believed_at,
+                now=now,
+            )
+        )
+
+        use_concepts_eff = (
+            bool(p.use_concepts) if p.use_concepts is not None else bool(self.config.use_concepts)
+        )
+        ent_ids_sub = list({str(e.from_id) for e in candidate_edges} | {str(e.to_id) for e in candidate_edges})
+        onto, hier, assoc, ground, name_to_id = await self._load_pgm_ontology_and_concepts(
+            target_space=target_space,
+            entity_ids=ent_ids_sub,
+            include_concepts=use_concepts_eff,
+        )
+
+        compiled = compile_rag_factor_graph(
+            candidate_edges,
+            edge_doc_keys,
+            doc_trust_signals=doc_trust_signals,
+            edge_trust_signals=edge_trust_signals,
+            functional_predicates=self.config.functional_predicates,
+            exclusive_predicate_groups=self.config.exclusive_predicate_groups,
+            ontology_spec=onto,
+            concept_hierarchy_edges=hier,
+            concept_association_edges=assoc,
+            entity_concept_edges=ground,
+            concept_name_to_id=name_to_id,
+            mutex_epsilon=self.config.pgm_mutex_epsilon,
+        )
+
+        resolved_evidence = resolve_evidence_map(p.pgm_evidence, compiled)
+        report = solve_factor_graph(
+            compiled.graph,
+            evidence=resolved_evidence,
+            damping=self.config.pgm_damping,
+            max_iter=self.config.pgm_max_iter,
+        )
+
+        source_rel_summary: Dict[str, float] = {}
+        for dk, svid in compiled.source_var_ids.items():
+            sb = report.beliefs.get(svid)
+            if sb is not None and sb.expected_value is not None:
+                source_rel_summary[dk] = round(float(sb.expected_value), 6)
+
+        for tr in graph_triples:
+            eid = str(tr["edge_id"]) if tr.get("edge_id") is not None else ""
+            fvid = compiled.edge_var_ids.get(eid)
+            b = report.beliefs.get(fvid) if fvid else None
+            if b is None:
+                continue
+            p_true = float(b.p_true if b.p_true is not None else 0.5)
+            tr["posterior_prob"] = round(p_true, 6)
+            tr["entropy_bits"] = round(float(b.entropy_bits), 6)
+            tr["conflict_score"] = round(float(b.conflict_score), 6)
+            tr["pgm_var_id"] = fvid
+            tr["source_reliabilities"] = {
+                dk: source_rel_summary[dk]
+                for dk in compiled.edge_doc_keys.get(eid, [])
+                if dk in source_rel_summary
+            }
+
+        min_post = (
+            p.min_posterior_prob
+            if p.min_posterior_prob is not None
+            else self.config.pgm_min_posterior
+        )
+        if min_post is not None:
+            floor = float(min_post)
+            graph_triples[:] = [
+                tr for tr in graph_triples if tr.get("posterior_prob", 1.0) >= floor
+            ]
+
+        return {
+            "converged": report.converged,
+            "iterations": report.iterations,
+            "max_delta": round(float(report.max_delta), 8),
+            "elapsed_ms": round(float(report.elapsed_ms), 3),
+            "num_variables": report.num_variables,
+            "num_factors": report.num_factors,
+            "source_reliabilities": source_rel_summary,
+        }
+
+    async def compile_space_factor_graph(
+        self,
+        space: Optional[str] = None,
+        *,
+        include_superseded: bool = False,
+        include_concepts: Optional[bool] = None,
+    ) -> CompiledRAGFactorGraph:
+        """Compile all active relations, sources, signals, and ontology rules in a space."""
+        target_space = space or self.config.space or "default"
+        all_edges = await self.store.get_all_relations_for_pgm(space=target_space)
+        active_edges: List[Edge] = []
+        for e in all_edges:
+            payload = e.payload if isinstance(e.payload, dict) else {}
+            if payload.get("dormant_since"):
+                continue
+            if not include_superseded and payload.get("superseded_by"):
+                continue
+            active_edges.append(e)
+
+        all_docs = await self.store.get_all_documents_for_pgm(space=target_space)
+        doc_by_id = {str(v.id): v for v in all_docs}
+        edge_doc_keys, doc_trust_signals, edge_trust_signals = (
+            await self._collect_pgm_sources_and_signals(
+                active_edges,
+                doc_vertices_map=doc_by_id,
+                space=target_space,
+            )
+        )
+
+        use_concepts_eff = (
+            bool(include_concepts)
+            if include_concepts is not None
+            else bool(self.config.use_concepts)
+        )
+        onto, hier, assoc, ground, name_to_id = await self._load_pgm_ontology_and_concepts(
+            target_space=target_space,
+            entity_ids=None,
+            include_concepts=use_concepts_eff,
+        )
+
+        return compile_rag_factor_graph(
+            active_edges,
+            edge_doc_keys,
+            doc_trust_signals=doc_trust_signals,
+            edge_trust_signals=edge_trust_signals,
+            functional_predicates=self.config.functional_predicates,
+            exclusive_predicate_groups=self.config.exclusive_predicate_groups,
+            ontology_spec=onto,
+            concept_hierarchy_edges=hier,
+            concept_association_edges=assoc,
+            entity_concept_edges=ground,
+            concept_name_to_id=name_to_id,
+            mutex_epsilon=self.config.pgm_mutex_epsilon,
+        )
+
+    async def solve_beliefs(
+        self,
+        space: Optional[str] = None,
+        *,
+        evidence: Optional[Dict[str, str]] = None,
+        include_superseded: bool = False,
+        include_concepts: Optional[bool] = None,
+    ) -> SolveReport:
+        """Compile the full space Factor Graph, run BP, and persist converged marginals.
+
+        Requires ``RAGConfig(enable_pgm=True)``. Persists results strictly scoped
+        to ``(realm, space)`` via ``post-graph``'s ``solve_and_persist_beliefs``.
+        """
+        target_space = space or self.config.space or "default"
+        compiled = await self.compile_space_factor_graph(
+            space=target_space,
+            include_superseded=include_superseded,
+            include_concepts=include_concepts,
+        )
+        resolved_evidence = resolve_evidence_map(evidence, compiled)
+        return await self.store.solve_and_persist_beliefs(
+            compiled.graph,
+            space=target_space,
+            evidence=resolved_evidence,
+            damping=self.config.pgm_damping,
+            max_iter=self.config.pgm_max_iter,
+        )
+
+    async def most_uncertain_facts(
+        self,
+        limit: int = 20,
+        *,
+        space: Optional[str] = None,
+        min_conflict: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        """Surface highest-entropy / highest-conflict persisted claims for human review."""
+        target_space = space or self.config.space or "default"
+        beliefs = await self.store.get_most_uncertain_beliefs(
+            space=target_space,
+            target_table="relations",
+            kind="fact",
+            limit=limit,
+            min_conflict=min_conflict,
+        )
+        return await self.store.enrich_fact_beliefs(beliefs, space=target_space)
+
+    async def get_source_reliability(
+        self,
+        doc_key: Optional[str] = None,
+        *,
+        space: Optional[str] = None,
+    ) -> Union[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Return inferred latent reliability ``E[R_d]`` and entropy per source document."""
+        target_space = space or self.config.space or "default"
+        var_ids = [source_var_id(doc_key)] if doc_key is not None else None
+        beliefs = await self.store.get_persisted_beliefs(
+            var_ids=var_ids,
+            space=target_space,
+            target_table="documents",
+            kind="source_reliability",
+        )
+        items: List[Dict[str, Any]] = []
+        for b in beliefs:
+            dk = b.target_id or parse_source_doc_key(b.var_id) or b.var_id
+            items.append(
+                {
+                    "doc_key": dk,
+                    "var_id": b.var_id,
+                    "expected_reliability": round(float(b.expected_value), 6)
+                    if b.expected_value is not None
+                    else None,
+                    "probs": {k: round(float(v), 6) for k, v in b.probs.items()},
+                    "entropy_bits": round(float(b.entropy_bits), 6),
+                    "conflict_score": round(float(b.conflict_score), 6),
+                    "solved_at": b.solved_at.isoformat() if b.solved_at else None,
+                }
+            )
+        if doc_key is not None:
+            return items[0] if items else None
+        items.sort(
+            key=lambda x: (
+                -(x["expected_reliability"] if x["expected_reliability"] is not None else -1.0),
+                x["doc_key"],
+            )
+        )
+        return items
+
+    async def query_conditional(
+        self,
+        question: str,
+        evidence: Dict[str, str],
+        param: Optional[QueryParam] = None,
+    ) -> Union[Dict[str, Any], Any]:
+        """Run a counterfactual conditional query ``P(claims | evidence)`` over the retrieved subgraph."""
+        base_param = param if param is not None else QueryParam()
+        cond_param = _dc_replace(
+            base_param,
+            use_pgm=True,
+            pgm_evidence=dict(evidence),
+        )
+        return await self.query(question, param=cond_param)

@@ -11,8 +11,12 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 from post_graph import (
     RESERVED_SPACE_ALL,
     AsyncPostGraph,
+    BeliefResult,
     CyclicReferenceError,
     Edge,
+    FactorGraph,
+    SolveReport,
+    TableNotFoundError,
     Vertex,
     WireBytesCallback,
     is_concurrent_creation,
@@ -179,6 +183,7 @@ class RAGGraphStore:
                 connection_or_pool=connection,
                 schema_per_realm=config.schema_per_realm,
                 enable_value_learning=config.enable_value_learning,
+                enable_pgm=config.enable_pgm,
                 on_wire_bytes=effective_on_wire_bytes,
                 track_wire_bytes=effective_track_wire_bytes,
             )
@@ -196,6 +201,7 @@ class RAGGraphStore:
                 pool_min_size=config.pool_min_size,
                 pool_max_size=config.pool_max_size,
                 enable_value_learning=config.enable_value_learning,
+                enable_pgm=config.enable_pgm,
                 on_wire_bytes=effective_on_wire_bytes,
                 track_wire_bytes=effective_track_wire_bytes,
                 **conn_kwargs,
@@ -6351,3 +6357,295 @@ class RAGGraphStore:
             window_days=window_days,
             now=now,
         )
+    # ---------------------------------------------- opt-in PGM storage helpers
+
+    async def get_edges_for_subjects(
+        self,
+        subject_ids: Sequence[Union[str, int]],
+        *,
+        relation_types: Optional[Sequence[str]] = None,
+        space: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> List[Edge]:
+        """Batch-fetch outgoing relation edges for *subject_ids* via post-graph public API."""
+        if not subject_ids:
+            return []
+        target_space = space if space is not None else self.space
+        try:
+            return await self.client.get_edges_for_vertices(
+                "relations",
+                self.realm,
+                subject_ids,
+                direction="out",
+                relation_types=relation_types,
+                space=target_space,
+                limit=limit,
+                include_embedding=False,
+                include_signals=bool(self.config.enable_signals),
+            )
+        except TableNotFoundError:
+            return []
+
+    async def get_edges_by_ids_for_pgm(
+        self,
+        edge_ids: Sequence[Union[str, int]],
+        *,
+        space: Optional[str] = None,
+    ) -> List[Edge]:
+        """Batch-fetch relation edges by ID for PGM compilation via post-graph public API."""
+        clean_ids = [str(i) for i in edge_ids if i is not None]
+        if not clean_ids:
+            return []
+        target_space = space if space is not None else self.space
+        try:
+            return await self.client.get_edges_by_ids(
+                "relations",
+                self.realm,
+                clean_ids,
+                space=target_space,
+                include_embedding=False,
+                include_signals=bool(self.config.enable_signals),
+            )
+        except TableNotFoundError:
+            return []
+
+    async def get_documents_by_ids_for_pgm(
+        self,
+        chunk_ids: Sequence[Union[str, int]],
+        *,
+        space: Optional[str] = None,
+    ) -> List[Vertex]:
+        """Batch-fetch document vertices by chunk ID via post-graph public API."""
+        clean_ids = [str(i) for i in chunk_ids if i is not None]
+        if not clean_ids:
+            return []
+        target_space = space if space is not None else self.space
+        try:
+            return await self.client.get_vertices_by_ids(
+                "documents",
+                self.realm,
+                clean_ids,
+                space=target_space,
+                include_embedding=False,
+                include_signals=bool(self.config.enable_signals),
+            )
+        except TableNotFoundError:
+            return []
+
+    async def get_all_relations_for_pgm(
+        self,
+        *,
+        space: Optional[str] = None,
+    ) -> List[Edge]:
+        """Fetch all relation edges in ``(realm, space)`` via post-graph public API."""
+        target_space = space if space is not None else self.space
+        try:
+            return await self.client.get_edges(
+                "relations",
+                self.realm,
+                space=target_space,
+                include_embedding=False,
+                include_signals=bool(self.config.enable_signals),
+            )
+        except TableNotFoundError:
+            return []
+
+    async def get_all_documents_for_pgm(
+        self,
+        *,
+        space: Optional[str] = None,
+    ) -> List[Vertex]:
+        """Fetch all document chunk vertices in ``(realm, space)`` via post-graph public API."""
+        target_space = space if space is not None else self.space
+        try:
+            return await self.client.get_vertices(
+                "documents",
+                self.realm,
+                space=target_space,
+                include_embedding=False,
+                include_signals=bool(self.config.enable_signals),
+            )
+        except TableNotFoundError:
+            return []
+
+    async def get_entity_concept_edges_for_pgm(
+        self,
+        entity_ids: Optional[Sequence[Union[str, int]]] = None,
+        *,
+        space: Optional[str] = None,
+    ) -> List[Edge]:
+        """Fetch entity-to-concept grounding edges via post-graph public API."""
+        target_space = space if space is not None else self.space
+        try:
+            if entity_ids is not None:
+                if not entity_ids:
+                    return []
+                return await self.client.get_edges_for_vertices(
+                    "entity_concepts",
+                    self.realm,
+                    entity_ids,
+                    direction="out",
+                    space=target_space,
+                    include_embedding=False,
+                    include_signals=False,
+                )
+            return await self.client.get_edges(
+                "entity_concepts",
+                self.realm,
+                space=target_space,
+                include_embedding=False,
+                include_signals=False,
+            )
+        except TableNotFoundError:
+            return []
+
+    async def solve_and_persist_beliefs(
+        self,
+        factor_graph: FactorGraph,
+        *,
+        space: Optional[str] = None,
+        evidence: Optional[Dict[str, str]] = None,
+        damping: Optional[float] = None,
+        tol: float = 1e-5,
+        max_iter: Optional[int] = None,
+    ) -> SolveReport:
+        """Solve *factor_graph* and persist converged marginals via post-graph."""
+        target_space = self._require_space(space)
+        return await self.client.solve_and_persist_beliefs(
+            self.realm,
+            factor_graph,
+            space=target_space,
+            evidence=evidence,
+            damping=self.config.pgm_damping if damping is None else float(damping),
+            tol=tol,
+            max_iter=self.config.pgm_max_iter if max_iter is None else int(max_iter),
+        )
+
+    async def get_persisted_beliefs(
+        self,
+        var_ids: Optional[Sequence[str]] = None,
+        *,
+        space: Optional[str] = None,
+        target_table: Optional[str] = None,
+        kind: Optional[str] = None,
+    ) -> List[BeliefResult]:
+        """Query persisted beliefs scoped to ``(realm, space)`` via post-graph."""
+        target_space = space if space is not None else self.space
+        return await self.client.get_beliefs(
+            self.realm,
+            var_ids=var_ids,
+            space=target_space,
+            target_table=target_table,
+            kind=kind,
+        )
+
+    async def get_most_uncertain_beliefs(
+        self,
+        *,
+        space: Optional[str] = None,
+        target_table: Optional[str] = None,
+        kind: Optional[str] = None,
+        limit: int = 20,
+        min_conflict: Optional[float] = None,
+    ) -> List[BeliefResult]:
+        """Query highest-uncertainty / highest-conflict persisted beliefs via post-graph."""
+        target_space = space if space is not None else self.space
+        return await self.client.get_most_uncertain_variables(
+            self.realm,
+            space=target_space,
+            target_table=target_table,
+            kind=kind,
+            limit=limit,
+            min_conflict=min_conflict,
+        )
+
+    async def clear_persisted_beliefs(
+        self,
+        *,
+        space: Optional[str] = None,
+        clear_graph: bool = False,
+    ) -> int:
+        """Clear persisted beliefs for ``(realm, space)`` via post-graph."""
+        target_space = space if space is not None else self.space
+        return await self.client.clear_beliefs(
+            self.realm,
+            space=target_space,
+            clear_graph=clear_graph,
+        )
+
+    async def enrich_fact_beliefs(
+        self,
+        beliefs: Sequence[BeliefResult],
+        *,
+        space: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Enrich persisted relation fact ``BeliefResult`` rows with triple metadata via post-graph."""
+        if not beliefs:
+            return []
+        target_space = space if space is not None else self.space
+        edge_ids: List[str] = []
+        for b in beliefs:
+            if b.target_id:
+                edge_ids.append(str(b.target_id))
+            elif b.var_id.startswith("edge:relations:"):
+                edge_ids.append(b.var_id[len("edge:relations:") :])
+
+        edge_map: Dict[str, Edge] = {}
+        if edge_ids:
+            try:
+                edges = await self.client.get_edges_by_ids(
+                    "relations",
+                    self.realm,
+                    edge_ids,
+                    space=target_space,
+                    include_embedding=False,
+                    include_signals=False,
+                )
+                edge_map = {str(e.id): e for e in edges}
+            except TableNotFoundError:
+                edge_map = {}
+
+        entity_ids: Set[str] = set()
+        for e in edge_map.values():
+            entity_ids.add(str(e.from_id))
+            entity_ids.add(str(e.to_id))
+
+        entity_names: Dict[str, str] = {}
+        if entity_ids:
+            try:
+                verts = await self.client.get_vertices_by_ids(
+                    "entities",
+                    self.realm,
+                    list(entity_ids),
+                    space=target_space,
+                    payload_fields=["name"],
+                    include_embedding=False,
+                    include_signals=False,
+                )
+                for v in verts:
+                    entity_names[str(v.id)] = str((v.payload or {}).get("name") or v.id)
+            except TableNotFoundError:
+                entity_names = {}
+
+        out: List[Dict[str, Any]] = []
+        for b in beliefs:
+            eid = str(b.target_id) if b.target_id else (
+                b.var_id[len("edge:relations:") :] if b.var_id.startswith("edge:relations:") else None
+            )
+            edge = edge_map.get(eid) if eid else None
+            payload = (edge.payload or {}) if edge is not None else {}
+            item: Dict[str, Any] = {
+                "var_id": b.var_id,
+                "edge_id": eid,
+                "subject": entity_names.get(str(edge.from_id), str(edge.from_id)) if edge else None,
+                "predicate": edge.relation_type if edge else None,
+                "object": entity_names.get(str(edge.to_id), str(edge.to_id)) if edge else None,
+                "description": payload.get("description", "") if edge else "",
+                "negated": bool(payload.get("negated", False)) if edge else False,
+                "posterior_prob": round(float(b.p_true if b.p_true is not None else 0.5), 6),
+                "entropy_bits": round(float(b.entropy_bits), 6),
+                "conflict_score": round(float(b.conflict_score), 6),
+                "solved_at": b.solved_at.isoformat() if b.solved_at else None,
+            }
+            out.append(item)
+        return out

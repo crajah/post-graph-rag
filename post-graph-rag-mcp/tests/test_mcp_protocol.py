@@ -47,6 +47,9 @@ EXPECTED_TOOLS = {
     "predict_value",
     "record_outcome",
     "value_calibration_stats",
+    "solve_beliefs",
+    "most_uncertain_facts",
+    "source_reliability",
 }
 
 EXPECTED_RESOURCES = {

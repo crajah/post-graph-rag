@@ -178,6 +178,10 @@ class QueryParam:
     value_weight: Optional[float] = None        # Multiplicative value modulation weight in [0, 1]
     min_value: Optional[float] = None           # Optional floor in [-1, 1] filtering low-value items
     include_value_in_context: Optional[bool] = None  # Render compact value tags in synthesis prompts
+    use_pgm: Optional[bool] = None              # Run lazy bi-temporal-safe query-time subgraph BP
+    min_posterior_prob: Optional[float] = None  # Optional posterior floor in [0, 1] when PGM is active
+    include_beliefs_in_context: Optional[bool] = None  # Render calibrated belief tags into synthesis prompts
+    pgm_evidence: Optional[Dict[str, str]] = None      # Counterfactual evidence clamping map for BP
 
 
 @dataclass

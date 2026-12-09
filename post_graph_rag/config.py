@@ -677,6 +677,37 @@ class RAGConfig:
         default_factory=lambda: float(_env("RAG_VALUE_BASELINE_SPILLOVER", "0.25"))
     )
 
+    # Opt-in Probabilistic Graph Model (PGM) layer over post-graph Factor Graphs.
+    # Strictly disabled by default (enable_pgm=False) for zero extra tables,
+    # zero extra queries, and 100% identical baseline retrieval.
+    enable_pgm: bool = field(
+        default_factory=lambda: _env("RAG_ENABLE_PGM", "0").lower() in ("1", "true", "yes")
+    )
+    use_pgm_in_retrieval: bool = field(
+        default_factory=lambda: _env("RAG_USE_PGM_IN_RETRIEVAL", "0").lower()
+        in ("1", "true", "yes")
+    )
+    include_beliefs_in_context: bool = field(
+        default_factory=lambda: _env("RAG_INCLUDE_BELIEFS_IN_CONTEXT", "0").lower()
+        in ("1", "true", "yes")
+    )
+    pgm_min_posterior: Optional[float] = field(
+        default_factory=lambda: (
+            float(_env("RAG_PGM_MIN_POSTERIOR", ""))
+            if _env("RAG_PGM_MIN_POSTERIOR", "").strip()
+            else None
+        )
+    )
+    pgm_mutex_epsilon: float = field(
+        default_factory=lambda: float(_env("RAG_PGM_MUTEX_EPSILON", "0.01"))
+    )
+    pgm_damping: float = field(
+        default_factory=lambda: float(_env("RAG_PGM_DAMPING", "0.5"))
+    )
+    pgm_max_iter: int = field(
+        default_factory=lambda: int(_env("RAG_PGM_MAX_ITER", "30"))
+    )
+
     def __post_init__(self) -> None:
         _validate_sync_callback(self.on_usage, "on_usage")
         _validate_sync_callback(self.on_wire_bytes, "on_wire_bytes")
