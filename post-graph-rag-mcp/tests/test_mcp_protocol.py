@@ -44,6 +44,9 @@ EXPECTED_TOOLS = {
     "clear_signal",
     "get_top_by_signal",
     "infer_signals",
+    "predict_value",
+    "record_outcome",
+    "value_calibration_stats",
 }
 
 EXPECTED_RESOURCES = {

@@ -173,6 +173,11 @@ class QueryParam:
     min_signal: Optional[float] = None          # Optional floor in [-1, 1] to filter strongly negative items
     include_signals_in_context: Optional[bool] = None  # Include compact decayed signal tags in LLM context
     include_provenance: Optional[bool] = None   # Attach batched source_doc_keys to entities and relationships
+    use_value_ranking: Optional[bool] = None    # Enable value-aware retrieval modulation (None = config default)
+    value_context: Optional[str] = None         # Optional goal/context for value predictions (e.g. "date_night")
+    value_weight: Optional[float] = None        # Multiplicative value modulation weight in [0, 1]
+    min_value: Optional[float] = None           # Optional floor in [-1, 1] filtering low-value items
+    include_value_in_context: Optional[bool] = None  # Render compact value tags in synthesis prompts
 
 
 @dataclass

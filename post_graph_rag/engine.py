@@ -50,6 +50,18 @@ from post_graph_rag.signals import (
     format_signal_tag,
     modulate_score,
 )
+from post_graph_rag.value import (
+    DEFAULT_KNN_K,
+    DEFAULT_PRIOR_PRECISION,
+    DEFAULT_W_CONCEPT_GRAPH,
+    DEFAULT_W_KNN,
+    DEFAULT_W_SOURCE,
+    CalibrationStats,
+    OutcomeEvent,
+    OutcomeReceipt,
+    ValuePrediction,
+    format_value_tag,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2219,6 +2231,121 @@ class GraphRAG:
                 scored_docs.sort(key=lambda item: (item[0], item[1]), reverse=True)
                 similar_docs = [(v, dist) for _, _, v, dist in scored_docs]
 
+        # Opt-in Predicted vs. Actual Value retrieval reranking, filtering, and context tags.
+        # Completely bypassed (zero extra queries) unless enabled in config or QueryParam.
+        value_rerank_active = bool(
+            (p.use_value_ranking is True)
+            or (p.use_value_ranking is None and self.config.use_value_in_retrieval)
+            or (p.min_value is not None)
+        )
+        include_val_ctx = (
+            p.include_value_in_context
+            if p.include_value_in_context is not None
+            else self.config.include_value_in_context
+        )
+        ent_val_map: Dict[str, ValuePrediction] = {}
+        rel_val_map: Dict[str, ValuePrediction] = {}
+        con_val_map: Dict[str, ValuePrediction] = {}
+        doc_val_map: Dict[str, ValuePrediction] = {}
+
+        if value_rerank_active or include_val_ctx:
+            val_ctx = p.value_context
+            val_space = p.space if p.space is not None else self.config.space
+            v_ent_ids = [str(v.id) for v, _ in similar_entities]
+            for tr in graph_triples:
+                if tr.get("src_key") is not None:
+                    v_ent_ids.append(str(tr["src_key"]))
+                if tr.get("tgt_key") is not None:
+                    v_ent_ids.append(str(tr["tgt_key"]))
+            v_rel_ids = [
+                str(tr["edge_id"]) for tr in graph_triples if tr.get("edge_id") is not None
+            ]
+            v_con_ids = [
+                str(c["concept_id"]) for c in concepts_data if c.get("concept_id") is not None
+            ]
+            v_doc_ids = [str(v.id) for v, _ in similar_docs]
+            ent_val_map = await self.store.predict_values_for_ids(
+                "entity", v_ent_ids, context=val_ctx, space=val_space, now=sig_now
+            )
+            rel_val_map = await self.store.predict_values_for_ids(
+                "relation", v_rel_ids, context=val_ctx, space=val_space, now=sig_now
+            )
+            con_val_map = await self.store.predict_values_for_ids(
+                "concept", v_con_ids, context=val_ctx, space=val_space, now=sig_now
+            )
+            doc_val_map = await self.store.predict_values_for_ids(
+                "document", v_doc_ids, context=val_ctx, space=val_space, now=sig_now
+            )
+
+        if value_rerank_active:
+            val_weight = (
+                p.value_weight
+                if p.value_weight is not None
+                else self.config.retrieval_value_weight
+            )
+            val_min = (
+                p.min_value if p.min_value is not None else self.config.retrieval_min_value
+            )
+
+            if similar_entities:
+                scored_entities = []
+                for idx, (v, dist) in enumerate(similar_entities):
+                    vp = ent_val_map.get(str(v.id))
+                    vv = vp.effective_value if vp is not None else 0.0
+                    if val_min is not None and vv < val_min:
+                        continue
+                    base = max(1e-6, 1.0 - float(dist)) if dist is not None else 1e-6
+                    scored_entities.append((modulate_score(base, vv, val_weight), -idx, v, dist))
+                scored_entities.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                similar_entities = [(v, dist) for _, _, v, dist in scored_entities]
+
+            if graph_triples:
+                scored_triples = []
+                for idx, tr in enumerate(graph_triples):
+                    eid = str(tr["edge_id"]) if tr.get("edge_id") is not None else ""
+                    rp = rel_val_map.get(eid)
+                    if rp is not None and (rp.realized_value is not None or rp.effective_value != 0.0):
+                        vv = rp.effective_value
+                    else:
+                        ep_vals = []
+                        for k in ("src_key", "tgt_key"):
+                            if tr.get(k) is not None:
+                                ep = ent_val_map.get(str(tr[k]))
+                                if ep is not None:
+                                    ep_vals.append(ep.effective_value)
+                        vv = sum(ep_vals) / len(ep_vals) if ep_vals else 0.0
+                    if val_min is not None and vv < val_min:
+                        continue
+                    base = 1.0 / (1.0 + idx)
+                    scored_triples.append((modulate_score(base, vv, val_weight), -idx, tr))
+                scored_triples.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                graph_triples = [tr for _, _, tr in scored_triples]
+
+            if concepts_data:
+                scored_concepts = []
+                for idx, c in enumerate(concepts_data):
+                    cid = str(c["concept_id"]) if c.get("concept_id") is not None else ""
+                    cp = con_val_map.get(cid)
+                    vv = cp.effective_value if cp is not None else 0.0
+                    if val_min is not None and vv < val_min:
+                        continue
+                    base = 1.0 / (1.0 + idx)
+                    scored_concepts.append((modulate_score(base, vv, val_weight), -idx, c))
+                scored_concepts.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                concepts_data = [c for _, _, c in scored_concepts]
+
+            if similar_docs:
+                scored_docs = []
+                for idx, (v, dist) in enumerate(similar_docs):
+                    dp = doc_val_map.get(str(v.id))
+                    vv = dp.effective_value if dp is not None else 0.0
+                    if val_min is not None and vv < val_min:
+                        continue
+                    base = 1.0 / (1.0 + idx)
+                    scored_docs.append((modulate_score(base, vv, val_weight), -idx, v, dist))
+                scored_docs.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                similar_docs = [(v, dist) for _, _, v, dist in scored_docs]
+
         if p.as_believed_at:
             # Belief time governs the document channel too. Filtering only the
             # relations left post-watermark text in the answer, so "what did we
@@ -2268,6 +2395,10 @@ class GraphRAG:
                 sm = evaluate_signal_map(ent_sig_map.get(str(v.id)), now=sig_now)
                 if sm:
                     item["signals"] = sm
+            if include_val_ctx:
+                vp = ent_val_map.get(str(v.id))
+                if vp is not None:
+                    item["value"] = vp.to_summary_dict()
             formatted_entities.append(item)
 
         if include_prov:
@@ -2287,6 +2418,18 @@ class GraphRAG:
                 if sm:
                     c["signals"] = sm
 
+        if include_val_ctx:
+            for tr in graph_triples:
+                eid = str(tr["edge_id"]) if tr.get("edge_id") is not None else ""
+                rp = rel_val_map.get(eid)
+                if rp is not None:
+                    tr["value"] = rp.to_summary_dict()
+            for c in concepts_data:
+                cid = str(c["concept_id"]) if c.get("concept_id") is not None else ""
+                cp = con_val_map.get(cid)
+                if cp is not None:
+                    c["value"] = cp.to_summary_dict()
+
         formatted_chunks = []
         for v, _dist in similar_docs:
             dist_val = float(_dist) if _dist is not None else None
@@ -2301,6 +2444,10 @@ class GraphRAG:
                 sm = evaluate_signal_map(doc_sig_map.get(str(v.id)), now=sig_now)
                 if sm:
                     chunk_item["signals"] = sm
+            if include_val_ctx:
+                dp = doc_val_map.get(str(v.id))
+                if dp is not None:
+                    chunk_item["value"] = dp.to_summary_dict()
             formatted_chunks.append(chunk_item)
 
         references = [{
@@ -3059,11 +3206,13 @@ class GraphRAG:
         data = data_res["data"]
         doc_passages = [
             f"Chunk [{idx + 1}] ({chunk['metadata'].get('document', 'Doc')})"
-            f"{format_signal_tag(chunk.get('signals'))}: {chunk['content']}"
+            f"{format_signal_tag(chunk.get('signals'))}{format_value_tag(chunk.get('value'))}: "
+            f"{chunk['content']}"
             for idx, chunk in enumerate(data["chunks"])
         ]
         entity_passages = [
-            f"- Entity {e['entity_name']} ({e['entity_type']}){format_signal_tag(e.get('signals'))}: "
+            f"- Entity {e['entity_name']} ({e['entity_type']}){format_signal_tag(e.get('signals'))}"
+            f"{format_value_tag(e.get('value'))}: "
             f"{e['description']}"
             for e in data["entities"]
         ]
@@ -3093,7 +3242,7 @@ class GraphRAG:
         triple_passages = [
             f"- ({r['src_id']}) --[{'NOT ' if r.get('negated') else ''}{r['relation_type']}"
             f" (weight={r['weight']})]--> ({r['tgt_id']}){_validity(r)}"
-            f"{format_signal_tag(r.get('signals'))}: {r['description']}"
+            f"{format_signal_tag(r.get('signals'))}{format_value_tag(r.get('value'))}: {r['description']}"
             for r in data["relationships"]
         ]
 
@@ -3116,7 +3265,8 @@ class GraphRAG:
         concept_passages = []
         for c in data.get("concepts", []):
             parts = [
-                f"- Concept {c.get('name')} ({c.get('kind')}){format_signal_tag(c.get('signals'))}: "
+                f"- Concept {c.get('name')} ({c.get('kind')}){format_signal_tag(c.get('signals'))}"
+                f"{format_value_tag(c.get('value'))}: "
                 f"{c.get('definition') or ''}".strip()
             ]
             if c.get("scope_in"):
@@ -3585,11 +3735,14 @@ Reference Document List:
 
         # Format full merged context (honoring caller token budgets; None = unlimited)
         doc_passages = [
-            f"[{idx + 1}] {ch['content']}" + format_signal_tag(ch.get("signals"))
+            f"[{idx + 1}] {ch['content']}"
+            + format_signal_tag(ch.get("signals"))
+            + format_value_tag(ch.get("value"))
             for idx, ch in enumerate(ordered_chunks)
         ]
         entity_passages = [
-            f"- {e['entity_name']} ({e.get('entity_type', 'Concept')}){format_signal_tag(e.get('signals'))}: "
+            f"- {e['entity_name']} ({e.get('entity_type', 'Concept')}){format_signal_tag(e.get('signals'))}"
+            f"{format_value_tag(e.get('value'))}: "
             f"{e.get('description', '')}"
             for e in merged_entities
         ]
@@ -3603,7 +3756,7 @@ Reference Document List:
             neg = " [NEGATED]" if r.get("negated") else ""
             triple_passages.append(
                 f"- ({r['src_id']}) --[{r['relation_type']}]{neg}--> ({r['tgt_id']}){period}"
-                f"{format_signal_tag(r.get('signals'))}: {r.get('description', '')}"
+                f"{format_signal_tag(r.get('signals'))}{format_value_tag(r.get('value'))}: {r.get('description', '')}"
             )
         community_passages = [
             f"- {c.get('title')}: {c.get('summary', '')}" for c in merged_comms
@@ -4310,5 +4463,109 @@ Reference Document List:
             spec=spec,
             policy=policy,
             space=space,
+            now=now,
+        )
+
+    # --------------------------------------- Predicted vs. Actual Value layer
+
+    async def predict_value(
+        self,
+        target_id_or_name: Union[str, int],
+        *,
+        kind: str = "entity",
+        context: Optional[str] = None,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+        knn_k: int = DEFAULT_KNN_K,
+        w_source: float = DEFAULT_W_SOURCE,
+        w_concept_graph: float = DEFAULT_W_CONCEPT_GRAPH,
+        w_knn: float = DEFAULT_W_KNN,
+        prior_precision: float = DEFAULT_PRIOR_PRECISION,
+    ) -> ValuePrediction:
+        """Deterministically predict value ``V_hat`` (zero LLM calls) with attribution and uncertainty."""
+        return await self.store.predict_value(
+            target_id_or_name,
+            kind=kind,
+            context=context,
+            space=space,
+            now=now,
+            knn_k=knn_k,
+            w_source=w_source,
+            w_concept_graph=w_concept_graph,
+            w_knn=w_knn,
+            prior_precision=prior_precision,
+        )
+
+    async def record_outcome(
+        self,
+        target_id_or_name: Union[str, int],
+        actual_value: Optional[float],
+        *,
+        kind: str = "entity",
+        context: Optional[str] = None,
+        outcome_kind: str = "explicit",
+        weight: Optional[float] = None,
+        backpropagate: bool = True,
+        learning_rate: Optional[float] = None,
+        baseline_spillover: Optional[float] = None,
+        exclude_shared_hubs: bool = True,
+        exclude_ids: Optional[Sequence[Union[str, int, Tuple[str, Union[str, int]]]]] = None,
+        scale: str = "signed",
+        space: Optional[str] = None,
+        observed_at: Optional[datetime] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> OutcomeReceipt:
+        """Record an experienced outcome and backpropagate prediction-error credit."""
+        return await self.store.record_outcome(
+            target_id_or_name,
+            actual_value,
+            kind=kind,
+            context=context,
+            outcome_kind=outcome_kind,
+            weight=weight,
+            backpropagate=backpropagate,
+            learning_rate=learning_rate,
+            baseline_spillover=baseline_spillover,
+            exclude_shared_hubs=exclude_shared_hubs,
+            exclude_ids=exclude_ids,
+            scale=scale,
+            space=space,
+            observed_at=observed_at,
+            metadata=metadata,
+        )
+
+    async def get_outcome_history(
+        self,
+        target_id_or_name: Union[str, int],
+        *,
+        kind: str = "entity",
+        context: Optional[str] = None,
+        space: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[OutcomeEvent]:
+        """Return immutable append-only outcome history for a target (newest first)."""
+        return await self.store.get_outcome_history(
+            target_id_or_name,
+            kind=kind,
+            context=context,
+            space=space,
+            limit=limit,
+        )
+
+    async def value_calibration_stats(
+        self,
+        *,
+        context: Optional[str] = None,
+        target_table: Optional[str] = None,
+        space: Optional[str] = None,
+        window_days: Optional[float] = None,
+        now: Optional[datetime] = None,
+    ) -> CalibrationStats:
+        """Inspect prediction accuracy (MAE, RMSE, bias, early-vs-late MAE curve)."""
+        return await self.store.value_calibration_stats(
+            context=context,
+            target_table=target_table,
+            space=space,
+            window_days=window_days,
             now=now,
         )
