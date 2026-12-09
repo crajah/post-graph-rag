@@ -3,6 +3,30 @@
 Releases before 1.13.0 are recorded in the git history and in the GitHub
 releases page; this file starts where the first entry was written.
 
+## 1.29.0
+
+### Added
+
+- **Opt-in Probabilistic Graph Model (PGM) layer (`crajah/post-graph-rag#20`, `crajah/post-graph-rag#23`):**
+  added `post_graph_rag.pgm` Factor Graph compiler, `GraphRAG.solve_beliefs()`,
+  `GraphRAG.most_uncertain_facts()`, `GraphRAG.get_source_reliability()`, and counterfactual
+  `GraphRAG.query_conditional()` backed by `post-graph>=1.22.0` Discrete Factor Graphs and
+  damped Loopy Belief Propagation (zero NumPy required).
+- **Dawid-Skene source reliability, calibrated uncertainty, and conflict separation:**
+  automatically infers latent source reliabilities `E[R_d]`, calibrated marginal posteriors
+  `posterior_prob`, Shannon `entropy_bits`, and `conflict_score` (distinguishing active
+  contradiction from unverified ignorance) across bi-temporal `as_of` / `as_believed_at`
+  snapshots with zero future leakage, bridging Continuous-Time Signals via
+  `beta * atanh(clip(s))` and compiling ontology/concept mutex, implication, and disjointness
+  constraints.
+- **Opt-in query-time subgraph BP and MCP tools:** added `RAGConfig` and `QueryParam` flags
+  (`enable_pgm`, `use_pgm` / `use_pgm_in_retrieval`, `include_beliefs_in_context`,
+  `min_posterior_prob` / `pgm_min_posterior`, `pgm_evidence`, all defaulting to `False` or
+  `None` for zero extra tables or queries when unused), plus MCP tools `solve_beliefs`,
+  `most_uncertain_facts`, and `source_reliability` and `recall` belief parameters.
+- **Upgraded `post-graph` dependency floor to `>=1.22.0`** for the opt-in Discrete Factor
+  Graph persistence and Belief Propagation engine.
+
 ## 1.28.0
 
 ### Added
