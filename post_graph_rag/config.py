@@ -642,6 +642,41 @@ class RAGConfig:
         default_factory=lambda: _env("RAG_INCLUDE_PROVENANCE", "0").lower() in ("1", "true", "yes")
     )
 
+    # Opt-in Predicted vs. Actual Value layer over post-graph outcome ledger.
+    # All flags default to False so existing deployments see zero extra tables,
+    # zero extra columns, zero extra queries, and 100% identical retrieval.
+    enable_value_learning: bool = field(
+        default_factory=lambda: _env("RAG_ENABLE_VALUE_LEARNING", "0").lower()
+        in ("1", "true", "yes")
+    )
+    use_value_in_retrieval: bool = field(
+        default_factory=lambda: _env("RAG_USE_VALUE_IN_RETRIEVAL", "0").lower()
+        in ("1", "true", "yes")
+    )
+    retrieval_value_weight: float = field(
+        default_factory=lambda: float(_env("RAG_RETRIEVAL_VALUE_WEIGHT", "0.25"))
+    )
+    retrieval_min_value: Optional[float] = field(
+        default_factory=lambda: (
+            float(_env("RAG_RETRIEVAL_MIN_VALUE", ""))
+            if _env("RAG_RETRIEVAL_MIN_VALUE", "").strip()
+            else None
+        )
+    )
+    include_value_in_context: bool = field(
+        default_factory=lambda: _env("RAG_INCLUDE_VALUE_IN_CONTEXT", "0").lower()
+        in ("1", "true", "yes")
+    )
+    value_half_life_days: float = field(
+        default_factory=lambda: float(_env("RAG_VALUE_HALF_LIFE_DAYS", "180.0"))
+    )
+    value_learning_rate: float = field(
+        default_factory=lambda: float(_env("RAG_VALUE_LEARNING_RATE", "0.35"))
+    )
+    value_baseline_spillover: float = field(
+        default_factory=lambda: float(_env("RAG_VALUE_BASELINE_SPILLOVER", "0.25"))
+    )
+
     def __post_init__(self) -> None:
         _validate_sync_callback(self.on_usage, "on_usage")
         _validate_sync_callback(self.on_wire_bytes, "on_wire_bytes")

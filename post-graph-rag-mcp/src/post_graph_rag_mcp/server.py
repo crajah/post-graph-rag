@@ -217,6 +217,8 @@ def _format_mcp_relation(rel: dict[str, Any]) -> dict[str, Any]:
         out["source_doc_keys"] = list(rel["source_doc_keys"])
     if "signals" in rel:
         out["signals"] = dict(rel["signals"])
+    if "value" in rel:
+        out["value"] = dict(rel["value"])
     return out
 
 
@@ -238,6 +240,8 @@ def _format_mcp_entity(ent: dict[str, Any]) -> dict[str, Any]:
         out["source_doc_keys"] = list(ent["source_doc_keys"])
     if "signals" in ent:
         out["signals"] = dict(ent["signals"])
+    if "value" in ent:
+        out["value"] = dict(ent["value"])
     return out
 
 
@@ -258,6 +262,8 @@ def _format_mcp_chunk(chunk: dict[str, Any]) -> dict[str, Any]:
         out["similarity"] = float(chunk["similarity"])
     if "signals" in chunk:
         out["signals"] = dict(chunk["signals"])
+    if "value" in chunk:
+        out["value"] = dict(chunk["value"])
     return out
 
 
@@ -543,6 +549,10 @@ def create_mcp_server(
         synthesize: bool = False,
         use_concepts: bool = False,
         include_provenance: bool | None = None,
+        value_context: str | None = None,
+        use_value_ranking: bool | None = None,
+        min_value: float | None = None,
+        include_value_in_context: bool | None = None,
     ) -> dict[str, Any]:
         """Retrieve current truth from the knowledge graph (superseded relations excluded).
 
@@ -552,6 +562,8 @@ def create_mcp_server(
         Set ``use_concepts=True`` to include semantic concept overlay bridging and dossiers.
         Set ``include_provenance=True`` to attach batched ``source_doc_keys`` to returned
         entities and relationships (defaults to ``RAG_INCLUDE_PROVENANCE``, which is False).
+        Optional value parameters (``value_context``, ``use_value_ranking``, ``min_value``,
+        ``include_value_in_context``) enable value-aware ranking, filtering, and tags.
         """
         if synthesize and not cfg.autonomous_llm_enabled:
             raise ValueError(
@@ -580,6 +592,10 @@ def create_mcp_server(
             include_superseded=False,
             use_concepts=use_concepts,
             include_provenance=include_provenance,
+            value_context=value_context,
+            use_value_ranking=use_value_ranking,
+            min_value=min_value,
+            include_value_in_context=include_value_in_context,
         )
 
         data_res = await rag.query_data(question, param=param)
@@ -1553,6 +1569,94 @@ def create_mcp_server(
             "entity": entity_id_or_name,
             "signals": {k: v.to_dict() for k, v in all_inf.items()},
         }
+
+    # ------------------------------------------ predicted vs. actual value
+
+    @mcp.tool(
+        name="predict_value",
+        description=(
+            "Deterministically predict expected utility V_hat in [-1, 1] (zero LLM calls) "
+            "for an entity, concept, relation, or document using source credit, concept/graph "
+            "neighborhood, and pgvector kNN over previously realized items, returning V_hat, "
+            "V_realized, effective_value, uncertainty, and human-readable attribution."
+        ),
+    )
+    async def predict_value(
+        target: str,
+        kind: Literal["entity", "concept", "relation", "document"] = "entity",
+        context: str | None = None,
+        space: str | None = None,
+    ) -> dict[str, Any]:
+        """Predict utility and return realized value, uncertainty, and attribution breakdown."""
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        pred = await rag.predict_value(
+            target,
+            kind=kind,
+            context=context,
+            space=target_space,
+        )
+        return pred.to_dict()
+
+    @mcp.tool(
+        name="record_outcome",
+        description=(
+            "Record an experienced outcome (explicit rating or implicit signal) for an entity, "
+            "concept, relation, or document in the immutable outcome ledger, compute prediction "
+            "error delta = V_actual - V_hat, and optionally backpropagate credit along exact "
+            "attribution contributors with hub protection."
+        ),
+    )
+    async def record_outcome(
+        target: str,
+        actual_value: float,
+        scale: Literal["signed", "unit", "stars5"] = "signed",
+        kind: Literal["entity", "concept", "relation", "document"] = "entity",
+        context: str | None = None,
+        outcome_kind: str = "explicit",
+        weight: float | None = None,
+        backpropagate: bool = True,
+        exclude_shared_hubs: bool = True,
+        space: str | None = None,
+    ) -> dict[str, Any]:
+        """Record an experienced outcome and return prediction error plus credit updates."""
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        receipt = await rag.record_outcome(
+            target,
+            actual_value,
+            kind=kind,
+            context=context,
+            outcome_kind=outcome_kind,
+            weight=weight,
+            backpropagate=backpropagate,
+            exclude_shared_hubs=exclude_shared_hubs,
+            scale=scale,
+            space=target_space,
+        )
+        return receipt.to_dict()
+
+    @mcp.tool(
+        name="value_calibration_stats",
+        description=(
+            "Inspect value prediction calibration accuracy (MAE, RMSE, mean bias, and "
+            "early-vs-late MAE learning curve) over recorded outcomes in PostgreSQL."
+        ),
+    )
+    async def value_calibration_stats(
+        context: str | None = None,
+        window_days: float | None = None,
+        space: str | None = None,
+    ) -> dict[str, Any]:
+        """Return calibration metrics across recorded outcomes in the active space."""
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        stats = await rag.value_calibration_stats(
+            context=context,
+            window_days=window_days,
+            space=target_space,
+        )
+        return stats.to_dict()
 
     # --------------------------------------------------------------- resources
 

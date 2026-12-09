@@ -48,6 +48,27 @@ from post_graph_rag.signals import (
     is_edge_active_for_ripple,
     with_excluded_entity_ids,
 )
+from post_graph_rag.value import (
+    DEFAULT_KNN_K,
+    DEFAULT_PRIOR_PRECISION,
+    DEFAULT_W_CONCEPT_GRAPH,
+    DEFAULT_W_KNN,
+    DEFAULT_W_SOURCE,
+    RECOMMENDER_PREDICATES,
+    AttributionContributor,
+    CalibrationStats,
+    OutcomeEvent,
+    OutcomeReceipt,
+    ValuePrediction,
+    aggregate_source_chunks_credit,
+    build_rag_value_neighborhood_policy,
+    combine_three_factor_prediction,
+    evaluate_contributor_credit,
+    normalize_value_context,
+    resolve_actual_value,
+    resolve_outcome_weight,
+    resolve_target_table,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +178,7 @@ class RAGGraphStore:
             self.client = AsyncPostGraph(
                 connection_or_pool=connection,
                 schema_per_realm=config.schema_per_realm,
+                enable_value_learning=config.enable_value_learning,
                 on_wire_bytes=effective_on_wire_bytes,
                 track_wire_bytes=effective_track_wire_bytes,
             )
@@ -173,6 +195,7 @@ class RAGGraphStore:
                 schema_per_realm=config.schema_per_realm,
                 pool_min_size=config.pool_min_size,
                 pool_max_size=config.pool_max_size,
+                enable_value_learning=config.enable_value_learning,
                 on_wire_bytes=effective_on_wire_bytes,
                 track_wire_bytes=effective_track_wire_bytes,
                 **conn_kwargs,
@@ -213,7 +236,7 @@ class RAGGraphStore:
         similarity search return nothing — a failure mode that is invisible at
         write time and produces irrelevant answers at read time.
         """
-        enable_sig = bool(self.config.enable_signals)
+        enable_sig = bool(self.config.enable_signals or self.config.enable_value_learning)
         for table in VERTEX_TABLES:
             try:
                 v_kwargs: Dict[str, Any] = {
@@ -359,6 +382,9 @@ class RAGGraphStore:
 
         if enable_sig:
             self.register_default_signal_specs()
+        if self.config.enable_value_learning:
+            await self.client.create_outcome_events_table(realm=self.realm)
+            await self.client.create_payload_index("documents", realm=self.realm, key="source")
         await self._ensure_relation_sources_index()
         # Hierarchy level: numeric expression index matching the numeric cast
         # the level predicate compiles to. Expression indexes apply to
@@ -5623,3 +5649,705 @@ class RAGGraphStore:
                 include_signals=True,
             )
         return {str(r.id): r.signals for r in rows if r.signals}
+
+    # --------------------------------------- Predicted vs. Actual Value layer
+
+    @staticmethod
+    def _is_doc_active(v: Vertex) -> bool:
+        payload = v.payload if isinstance(v.payload, dict) else {}
+        return payload.get("tombstoned") is not True and payload.get("tombstoned_at") is None
+
+    def _value_half_life_seconds(self) -> float:
+        days = float(self.config.value_half_life_days)
+        return max(1.0, days) * 86400.0
+
+    async def _resolve_value_target(
+        self,
+        target_id_or_name: Union[str, int],
+        kind: str = "entity",
+        *,
+        space: Optional[str] = None,
+    ) -> Tuple[str, str, str, Optional[str], Union[Vertex, Edge], str]:
+        """Resolve *target_id_or_name* to ``(kind, table, id, name, obj, eff_space)``."""
+        norm_kind, table_name = resolve_target_table(kind)
+        eff_space = space if space is not None else self.space
+
+        if norm_kind == "entity":
+            vid = await self._resolve_entity_vertex_id(target_id_or_name, space=eff_space)
+            obj = await self.client.get_vertex(
+                "entities", self.realm, vid, include_embedding=True, include_signals=True
+            )
+            if obj is None:
+                raise ValueError(
+                    f"Entity {target_id_or_name!r} not found in realm {self.realm!r} (space={eff_space!r})."
+                )
+            obj_space = str(obj.space or eff_space)
+            if eff_space != RESERVED_SPACE_ALL and obj_space != eff_space:
+                raise ValueError(
+                    f"Entity {target_id_or_name!r} does not belong to space {eff_space!r}."
+                )
+            name = (obj.payload or {}).get("name")
+            return norm_kind, table_name, str(obj.id), (str(name) if name else None), obj, obj_space
+
+        if norm_kind == "concept":
+            c_space = self.resolve_concept_space(space)
+            cid = await self._resolve_concept_vertex_id(target_id_or_name, space=space)
+            obj = await self.client.get_vertex(
+                "concepts", self.realm, cid, include_embedding=True, include_signals=True
+            )
+            if obj is None:
+                raise ValueError(f"Concept {target_id_or_name!r} not found in realm {self.realm!r}.")
+            obj_space = str(obj.space or c_space)
+            name = (obj.payload or {}).get("name")
+            return norm_kind, table_name, str(obj.id), (str(name) if name else None), obj, obj_space
+
+        if norm_kind == "document":
+            raw = str(target_id_or_name).strip()
+            if not raw:
+                raise ValueError("Document target must be non-empty.")
+            doc_id = raw.split("/")[-1] if ("/" in raw and raw.split("/")[-1].isdigit()) else raw
+            obj = None
+            if doc_id.isdigit():
+                obj = await self.client.get_vertex(
+                    "documents", self.realm, doc_id, include_embedding=True, include_signals=True
+                )
+            if obj is None:
+                chunk_ids = await self._resolve_document_chunk_ids(raw, space=eff_space)
+                if chunk_ids:
+                    obj = await self.client.get_vertex(
+                        "documents",
+                        self.realm,
+                        chunk_ids[0],
+                        include_embedding=True,
+                        include_signals=True,
+                    )
+            if obj is None:
+                raise ValueError(
+                    f"Document {target_id_or_name!r} not found in realm {self.realm!r} (space={eff_space!r})."
+                )
+            obj_space = str(obj.space or eff_space)
+            if eff_space != RESERVED_SPACE_ALL and obj_space != eff_space:
+                raise ValueError(
+                    f"Document {target_id_or_name!r} does not belong to space {eff_space!r}."
+                )
+            p = obj.payload or {}
+            name = p.get("document") or p.get("doc_key") or p.get("source")
+            return norm_kind, table_name, str(obj.id), (str(name) if name else None), obj, obj_space
+
+        # relation
+        raw_eid = str(target_id_or_name).strip()
+        if not raw_eid:
+            raise ValueError("Relation target ID must be non-empty.")
+        eid = raw_eid.split("/")[-1] if "/" in raw_eid else raw_eid
+        edge = await self.client.get_edge(
+            "relations", self.realm, eid, include_embedding=True, include_signals=True
+        )
+        if edge is None:
+            raise ValueError(
+                f"Relation {target_id_or_name!r} not found in realm {self.realm!r}."
+            )
+        obj_space = str(edge.space or eff_space)
+        if eff_space != RESERVED_SPACE_ALL and obj_space != eff_space:
+            raise ValueError(
+                f"Relation {target_id_or_name!r} does not belong to space {eff_space!r}."
+            )
+        return norm_kind, table_name, str(edge.id), str(edge.relation_type), edge, obj_space
+
+    async def _collect_source_factor_for_docs(
+        self,
+        doc_vertices: Sequence[Vertex],
+        *,
+        context: Optional[str],
+        eff_space: str,
+        ts_now: datetime,
+    ) -> List[Tuple[AttributionContributor, float, bool]]:
+        """Build Factor 1 source contributors with source-level continuous-time credit aggregation."""
+        active_docs = [v for v in doc_vertices if self._is_doc_active(v)]
+        if not active_docs:
+            return []
+
+        items: List[Tuple[AttributionContributor, float, bool]] = []
+        seen_sources: Set[str] = set()
+        seen_doc_ids: Set[str] = set()
+
+        for dv in active_docs:
+            did = str(dv.id)
+            if did in seen_doc_ids:
+                continue
+            seen_doc_ids.add(did)
+            payload = dv.payload if isinstance(dv.payload, dict) else {}
+            src_name = str(payload.get("source") or "").strip()
+            doc_key = str(payload.get("doc_key") or "").strip()
+            label = src_name or doc_key or str(payload.get("document") or did)
+
+            if src_name:
+                if src_name in seen_sources:
+                    continue
+                seen_sources.add(src_name)
+                siblings = await self.client.find_vertices(
+                    "documents",
+                    self.realm,
+                    space=eff_space,
+                    limit=64,
+                    eq_filters={"source": src_name},
+                    include_embedding=False,
+                    include_signals=True,
+                )
+                active_siblings = [s for s in siblings if self._is_doc_active(s)]
+                sig_list = [s.signals for s in active_siblings] if active_siblings else [dv.signals]
+                score, informed = aggregate_source_chunks_credit(
+                    sig_list, context=context, now=ts_now
+                )
+            else:
+                score, informed = evaluate_contributor_credit(
+                    dv.signals, context=context, now=ts_now, include_trust=True
+                )
+
+            items.append(
+                (
+                    AttributionContributor(
+                        table="documents",
+                        id=did,
+                        role="source",
+                        share=1.0,
+                        label=label,
+                    ),
+                    score,
+                    informed,
+                )
+            )
+        return items
+
+    async def _find_shared_hub_neighbor_ids(
+        self,
+        target_entity_id: str,
+        neighbor_entity_ids: Sequence[str],
+        *,
+        eff_space: str,
+        ts_now: datetime,
+        min_hub_degree: int = 6,
+    ) -> Set[str]:
+        """Identify shared cross-document or high-degree hub entities among neighbor contributors."""
+        candidates = list(dict.fromkeys(str(nid) for nid in neighbor_entity_ids if str(nid)))
+        if not candidates:
+            return set()
+
+        mention_pol = RipplePolicy(
+            max_hops=1,
+            direction="in",
+            edge_tables=("doc_mentions",),
+            scope="space",
+            hop_decay=1.0,
+            min_magnitude=0.01,
+        )
+        rel_pol = RipplePolicy(
+            max_hops=1,
+            direction="both",
+            edge_tables=("relations",),
+            scope="space",
+            hop_decay=1.0,
+            min_magnitude=0.01,
+            max_targets=min_hub_degree + 2,
+        )
+
+        target_doc_nbrs = await self.client.get_signal_neighborhood(
+            "entities", self.realm, target_entity_id, policy=mention_pol, space=eff_space, now=ts_now
+        )
+        target_doc_ids = {
+            str(v.id) for v, _ in target_doc_nbrs if v.table_name == "documents" and self._is_doc_active(v)
+        }
+        target_sources = {
+            str((v.payload or {}).get("source") or (v.payload or {}).get("doc_key") or v.id)
+            for v, _ in target_doc_nbrs
+            if v.table_name == "documents" and self._is_doc_active(v)
+        }
+
+        hubs: Set[str] = set()
+        for nid in candidates:
+            nbr_docs = await self.client.get_signal_neighborhood(
+                "entities", self.realm, nid, policy=mention_pol, space=eff_space, now=ts_now
+            )
+            active_docs = [
+                v for v, _ in nbr_docs if v.table_name == "documents" and self._is_doc_active(v)
+            ]
+            if len(active_docs) >= 2:
+                other_sources = {
+                    str((v.payload or {}).get("source") or (v.payload or {}).get("doc_key") or v.id)
+                    for v in active_docs
+                    if str(v.id) not in target_doc_ids
+                }
+                if other_sources - target_sources:
+                    hubs.add(nid)
+                    continue
+            nbr_rels = await self.client.get_signal_neighborhood(
+                "entities", self.realm, nid, policy=rel_pol, space=eff_space, now=ts_now
+            )
+            if len(nbr_rels) >= min_hub_degree:
+                hubs.add(nid)
+        return hubs
+
+    async def predict_value(
+        self,
+        target_id_or_name: Union[str, int],
+        *,
+        kind: str = "entity",
+        context: Optional[str] = None,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+        knn_k: int = DEFAULT_KNN_K,
+        w_source: float = DEFAULT_W_SOURCE,
+        w_concept_graph: float = DEFAULT_W_CONCEPT_GRAPH,
+        w_knn: float = DEFAULT_W_KNN,
+        prior_precision: float = DEFAULT_PRIOR_PRECISION,
+    ) -> ValuePrediction:
+        """Compute deterministic zero-LLM 3-factor predicted value ``V_hat`` and attribution."""
+        ts_now = now if now is not None else datetime.now(timezone.utc)
+        eff_ctx = normalize_value_context(context)
+        hl_sec = self._value_half_life_seconds()
+
+        norm_kind, target_table, target_id, target_name, target_obj, eff_space = (
+            await self._resolve_value_target(target_id_or_name, kind=kind, space=space)
+        )
+
+        realized = await self.client.get_realized_value(
+            self.realm,
+            target_table,
+            target_id,
+            context=eff_ctx,
+            half_life_seconds=hl_sec,
+            space=eff_space,
+            now=ts_now,
+        )
+
+        source_items: List[Tuple[AttributionContributor, float, bool]] = []
+        concept_graph_items: List[Tuple[AttributionContributor, float, bool]] = []
+        knn_items: List[Tuple[AttributionContributor, float, bool]] = []
+
+        if norm_kind == "entity":
+            # Factor 1a: provenance documents mentioning this entity.
+            doc_pol = RipplePolicy(
+                max_hops=1,
+                direction="in",
+                edge_tables=("doc_mentions",),
+                scope="space",
+                hop_decay=1.0,
+                min_magnitude=0.01,
+            )
+            doc_nbrs = await self.client.get_signal_neighborhood(
+                "entities", self.realm, target_id, policy=doc_pol, space=eff_space, now=ts_now
+            )
+            mentioning_docs = [v for v, _ in doc_nbrs if v.table_name == "documents"]
+            source_items.extend(
+                await self._collect_source_factor_for_docs(
+                    mentioning_docs, context=eff_ctx, eff_space=eff_space, ts_now=ts_now
+                )
+            )
+
+            # Factor 1b (recommender/author entities) + Factor 2 (concepts & 1-2 hop neighbors).
+            rec_ent_ids: Set[str] = set()
+            cg_pol = build_rag_value_neighborhood_policy(
+                kind="entity",
+                scope="space",
+                max_hops=2,
+                recommender_entity_ids_out=rec_ent_ids,
+                now=ts_now,
+            )
+            cg_nbrs = await self.client.get_signal_neighborhood(
+                "entities", self.realm, target_id, policy=cg_pol, space=eff_space, now=ts_now
+            )
+            for nv, att in cg_nbrs:
+                w = abs(float(att))
+                if w <= 0.0:
+                    continue
+                lbl = str((nv.payload or {}).get("name") or nv.id)
+                if nv.table_name == "concepts":
+                    score, informed = evaluate_contributor_credit(
+                        nv.signals, context=eff_ctx, now=ts_now, include_trust=False
+                    )
+                    concept_graph_items.append(
+                        (
+                            AttributionContributor(
+                                table="concepts",
+                                id=str(nv.id),
+                                role="concept",
+                                share=w,
+                                label=lbl,
+                            ),
+                            score,
+                            informed,
+                        )
+                    )
+                elif nv.table_name == "entities" and str(nv.id) in rec_ent_ids:
+                    score, informed = evaluate_contributor_credit(
+                        nv.signals, context=eff_ctx, now=ts_now, include_trust=True
+                    )
+                    source_items.append(
+                        (
+                            AttributionContributor(
+                                table="entities",
+                                id=str(nv.id),
+                                role="source",
+                                share=w,
+                                label=lbl,
+                            ),
+                            score,
+                            informed,
+                        )
+                    )
+                elif nv.table_name == "entities":
+                    score, informed = evaluate_contributor_credit(
+                        nv.signals, context=eff_ctx, now=ts_now, include_trust=False
+                    )
+                    concept_graph_items.append(
+                        (
+                            AttributionContributor(
+                                table="entities",
+                                id=str(nv.id),
+                                role="neighbor",
+                                share=w,
+                                label=lbl,
+                            ),
+                            score,
+                            informed,
+                        )
+                    )
+
+        elif norm_kind == "concept":
+            cg_pol = build_rag_value_neighborhood_policy(
+                kind="concept", scope="space", max_hops=2, now=ts_now
+            )
+            cg_nbrs = await self.client.get_signal_neighborhood(
+                "concepts", self.realm, target_id, policy=cg_pol, space=eff_space, now=ts_now
+            )
+            for nv, att in cg_nbrs:
+                w = abs(float(att))
+                if w <= 0.0:
+                    continue
+                lbl = str((nv.payload or {}).get("name") or nv.id)
+                score, informed = evaluate_contributor_credit(
+                    nv.signals, context=eff_ctx, now=ts_now, include_trust=False
+                )
+                concept_graph_items.append(
+                    (
+                        AttributionContributor(
+                            table=nv.table_name or "concepts",
+                            id=str(nv.id),
+                            role="concept",
+                            share=w,
+                            label=lbl,
+                        ),
+                        score,
+                        informed,
+                    )
+                )
+
+        elif norm_kind == "document":
+            assert isinstance(target_obj, Vertex)
+            source_items.extend(
+                await self._collect_source_factor_for_docs(
+                    [target_obj], context=eff_ctx, eff_space=eff_space, ts_now=ts_now
+                )
+            )
+            ent_pol = RipplePolicy(
+                max_hops=1,
+                direction="out",
+                edge_tables=("doc_mentions",),
+                scope="space",
+                hop_decay=1.0,
+                min_magnitude=0.01,
+            )
+            ent_nbrs = await self.client.get_signal_neighborhood(
+                "documents", self.realm, target_id, policy=ent_pol, space=eff_space, now=ts_now
+            )
+            for nv, att in ent_nbrs:
+                if nv.table_name != "entities":
+                    continue
+                w = abs(float(att))
+                lbl = str((nv.payload or {}).get("name") or nv.id)
+                score, informed = evaluate_contributor_credit(
+                    nv.signals, context=eff_ctx, now=ts_now, include_trust=False
+                )
+                concept_graph_items.append(
+                    (
+                        AttributionContributor(
+                            table="entities",
+                            id=str(nv.id),
+                            role="neighbor",
+                            share=w,
+                            label=lbl,
+                        ),
+                        score,
+                        informed,
+                    )
+                )
+
+        elif norm_kind == "relation":
+            assert isinstance(target_obj, Edge)
+            payload = target_obj.payload if isinstance(target_obj.payload, dict) else {}
+            src_chunk_ids = [str(cid) for cid in (payload.get("source_chunks") or []) if cid is not None]
+            if src_chunk_ids:
+                src_docs = await self.client.get_vertices_by_ids(
+                    "documents",
+                    self.realm,
+                    src_chunk_ids,
+                    include_embedding=False,
+                    include_signals=True,
+                )
+                source_items.extend(
+                    await self._collect_source_factor_for_docs(
+                        src_docs, context=eff_ctx, eff_space=eff_space, ts_now=ts_now
+                    )
+                )
+            endpoints = await self.client.get_vertices_by_ids(
+                "entities",
+                self.realm,
+                [str(target_obj.from_id), str(target_obj.to_id)],
+                include_embedding=False,
+                include_signals=True,
+            )
+            is_rec_rel = str(target_obj.relation_type or "").strip().lower() in RECOMMENDER_PREDICATES
+            for ep in endpoints:
+                lbl = str((ep.payload or {}).get("name") or ep.id)
+                score, informed = evaluate_contributor_credit(
+                    ep.signals, context=eff_ctx, now=ts_now, include_trust=is_rec_rel
+                )
+                if is_rec_rel and str(ep.id) == str(target_obj.from_id):
+                    source_items.append(
+                        (
+                            AttributionContributor(
+                                table="entities", id=str(ep.id), role="source", share=1.0, label=lbl
+                            ),
+                            score,
+                            informed,
+                        )
+                    )
+                else:
+                    concept_graph_items.append(
+                        (
+                            AttributionContributor(
+                                table="entities", id=str(ep.id), role="neighbor", share=1.0, label=lbl
+                            ),
+                            score,
+                            informed,
+                        )
+                    )
+
+        # Factor 3: pgvector kNN similarity over previously realized items in same (realm, space).
+        emb = getattr(target_obj, "embedding", None)
+        if emb and knn_k > 0:
+            active_where: List[tuple] = []
+            if target_table == "entities":
+                active_where.append(("archived_at", "is_null", None))
+                if self.config.exclude_dormant_entities:
+                    active_where.append(("dormant_since", "is_null", None))
+            elif target_table == "documents":
+                active_where.append(("tombstoned_at", "is_null", None))
+            elif target_table == "concepts":
+                active_where.append(("dormant_since", "is_null", None))
+            elif target_table == "relations":
+                active_where.extend(
+                    [
+                        ("dormant_since", "is_null", None),
+                        ("superseded_by", "is_null", None),
+                        ("t_expired", "is_null", None),
+                    ]
+                )
+            knn_hits = await self.client.search_similar_with_realized_value(
+                target_table,
+                self.realm,
+                emb,
+                top_k=knn_k,
+                context=eff_ctx,
+                exclude_target_ids=[target_id],
+                half_life_seconds=hl_sec,
+                space=eff_space,
+                is_edge=(norm_kind == "relation"),
+                where=active_where or None,
+                now=ts_now,
+            )
+            for nbr, dist, rv in knn_hits:
+                sim = 1.0 - float(dist)
+                if sim <= 0.0 or rv.value is None:
+                    continue
+                p = nbr.payload if isinstance(nbr.payload, dict) else {}
+                lbl = str(p.get("name") or p.get("document") or p.get("doc_key") or nbr.id)
+                knn_items.append(
+                    (
+                        AttributionContributor(
+                            table=target_table,
+                            id=str(nbr.id),
+                            role="knn",
+                            share=sim,
+                            label=lbl,
+                        ),
+                        rv.value,
+                        True,
+                    )
+                )
+
+        return combine_three_factor_prediction(
+            target_kind=norm_kind,
+            target_table=target_table,
+            target_id=target_id,
+            target_name=target_name,
+            context=eff_ctx,
+            source_items=source_items,
+            concept_graph_items=concept_graph_items,
+            knn_items=knn_items,
+            realized=realized,
+            w_source=w_source,
+            w_concept_graph=w_concept_graph,
+            w_knn=w_knn,
+            prior_precision=prior_precision,
+            now=ts_now,
+        )
+
+    async def predict_values_for_ids(
+        self,
+        kind: str,
+        ids: Sequence[Union[str, int]],
+        *,
+        context: Optional[str] = None,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, ValuePrediction]:
+        """Predict values for a batch of retrieved IDs of *kind* in ``(realm, space)``."""
+        clean_ids = list(dict.fromkeys(str(i) for i in ids if i is not None))
+        if not clean_ids:
+            return {}
+        out: Dict[str, ValuePrediction] = {}
+        for item_id in clean_ids:
+            try:
+                pred = await self.predict_value(
+                    item_id, kind=kind, context=context, space=space, now=now
+                )
+                out[item_id] = pred
+            except Exception as exc:
+                logger.debug("predict_value skipped for %s %s: %s", kind, item_id, exc)
+        return out
+
+    async def record_outcome(
+        self,
+        target_id_or_name: Union[str, int],
+        actual_value: Optional[float],
+        *,
+        kind: str = "entity",
+        context: Optional[str] = None,
+        outcome_kind: str = "explicit",
+        weight: Optional[float] = None,
+        backpropagate: bool = True,
+        learning_rate: Optional[float] = None,
+        baseline_spillover: Optional[float] = None,
+        exclude_shared_hubs: bool = True,
+        exclude_ids: Optional[Sequence[Union[str, int, Tuple[str, Union[str, int]]]]] = None,
+        scale: str = "signed",
+        space: Optional[str] = None,
+        observed_at: Optional[datetime] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> OutcomeReceipt:
+        """Capture current ``V_hat`` + attribution, append immutable outcome, and backpropagate credit."""
+        ts_obs = observed_at if observed_at is not None else datetime.now(timezone.utc)
+        eff_ctx = normalize_value_context(context)
+        eff_actual = resolve_actual_value(actual_value, outcome_kind=outcome_kind, scale=scale)
+        eff_weight = resolve_outcome_weight(outcome_kind, weight)
+        eff_lr = (
+            float(learning_rate)
+            if learning_rate is not None
+            else float(self.config.value_learning_rate)
+        )
+        eff_spill = (
+            float(baseline_spillover)
+            if baseline_spillover is not None
+            else float(self.config.value_baseline_spillover)
+        )
+        hl_sec = self._value_half_life_seconds()
+
+        # Step 1: Capture exact V_hat and attribution at the moment the outcome arrives.
+        pred = await self.predict_value(
+            target_id_or_name, kind=kind, context=eff_ctx, space=space, now=ts_obs
+        )
+        eff_space = space if (space is not None and space != RESERVED_SPACE_ALL) else self.space
+
+        # Step 2: Assemble exclusion list (protect kNN items and shared cross-domain hubs).
+        eff_exclude: List[Union[str, int, Tuple[str, Union[str, int]]]] = list(exclude_ids or [])
+        for c in pred.attribution:
+            if c.role == "knn":
+                eff_exclude.append((c.table, c.id))
+
+        if backpropagate and exclude_shared_hubs and pred.target_kind == "entity":
+            neighbor_ent_ids = [
+                c.id for c in pred.attribution if c.role == "neighbor" and c.table == "entities"
+            ]
+            if neighbor_ent_ids:
+                hub_ids = await self._find_shared_hub_neighbor_ids(
+                    pred.target_id,
+                    neighbor_ent_ids,
+                    eff_space=eff_space,
+                    ts_now=ts_obs,
+                )
+                for hid in sorted(hub_ids):
+                    eff_exclude.append(("entities", hid))
+
+        # Step 3: Append immutable ledger row and backpropagate delta along exact attribution.
+        return await self.client.record_outcome_event(
+            self.realm,
+            pred.target_table,
+            pred.target_id,
+            eff_actual,
+            predicted_value=pred.predicted_value,
+            context=eff_ctx,
+            outcome_kind=outcome_kind,
+            weight=eff_weight,
+            attribution=pred.attribution,
+            backpropagate=backpropagate,
+            learning_rate=eff_lr,
+            baseline_spillover=eff_spill,
+            half_life_seconds=hl_sec,
+            exclude_ids=eff_exclude,
+            scale="signed",
+            space=eff_space,
+            observed_at=ts_obs,
+            metadata=metadata,
+        )
+
+    async def get_outcome_history(
+        self,
+        target_id_or_name: Union[str, int],
+        *,
+        kind: str = "entity",
+        context: Optional[str] = None,
+        space: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[OutcomeEvent]:
+        """Return immutable outcome ledger history for a target (newest first)."""
+        _, target_table, target_id, _, _, eff_space = await self._resolve_value_target(
+            target_id_or_name, kind=kind, space=space
+        )
+        return await self.client.get_outcome_history(
+            self.realm,
+            target_table,
+            target_id,
+            context=context,
+            space=eff_space,
+            limit=limit,
+        )
+
+    async def value_calibration_stats(
+        self,
+        *,
+        context: Optional[str] = None,
+        target_table: Optional[str] = None,
+        space: Optional[str] = None,
+        window_days: Optional[float] = None,
+        now: Optional[datetime] = None,
+    ) -> CalibrationStats:
+        """Return MAE, RMSE, mean prediction bias, and early-vs-late MAE curve."""
+        eff_space = space if space is not None else self.space
+        return await self.client.get_value_calibration_stats(
+            self.realm,
+            context=context,
+            target_table=target_table,
+            space=eff_space,
+            window_days=window_days,
+            now=now,
+        )
