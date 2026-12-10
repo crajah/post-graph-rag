@@ -3,7 +3,7 @@
   "name": "io.github.crajah/post-graph-rag-mcp",
   "title": "post-graph-rag-mcp",
   "description": "Bi-temporal Graph RAG memory on PostgreSQL + pgvector that retires superseded facts.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "websiteUrl": "https://github.com/crajah/post-graph-rag",
   "repository": {
     "url": "https://github.com/crajah/post-graph-rag",
@@ -14,7 +14,7 @@
     {
       "registryType": "pypi",
       "identifier": "post-graph-rag-mcp",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

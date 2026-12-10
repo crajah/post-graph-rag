@@ -168,7 +168,7 @@ Each realm records its `(embedding_model, embedding_dim)` fingerprint in Postgre
 
 ## Complete MCP Surface
 
-### 28 Tools
+### 29 Tools
 
 **Core Bi-Temporal Memory (8):**
 
@@ -211,6 +211,12 @@ Each realm records its `(embedding_model, embedding_dim)` fingerprint in Postgre
 | `solve_beliefs` | Compile the space Factor Graph (triples, latent source reliabilities, functional/exclusive mutex constraints, and live Signals), run damped Loopy Belief Propagation, and persist converged marginals in PostgreSQL. |
 | `most_uncertain_facts` | List the highest-entropy and highest-conflict persisted factual claims for human verification or conflict adjudication. |
 | `source_reliability` | Inspect inferred latent reliability `E[R_d]` and uncertainty for one source document (by `doc_key`) or all sources in the space. |
+
+**Opt-In Domain-Scoped Transferable Trust (1, requires `RAG_ENABLE_SIGNALS=1`):**
+
+| Tool | Purpose |
+| :--- | :--- |
+| `infer_domain_trust` | Evaluate orthogonal baseline integrity (`signals["trust"]`) vs. domain-scoped competence (`signals["value_credit:<domain>"]`) for an `entity`, `concept`, or `document` against the stored Concept DAG, `disjoint_with` barriers, stakes guards, and bounded 2-hop endorsement walks. |
 
 ### 6 Resources
 
@@ -269,6 +275,7 @@ Reverting a prior decision (`Clerk -> BetterAuth -> Clerk`) or flipping polarity
 | `RAG_USE_VALUE_IN_RETRIEVAL` | `0` | Set `1` to modulate and filter retrieval by learned value predictions (`RAG_RETRIEVAL_VALUE_WEIGHT`, `RAG_RETRIEVAL_MIN_VALUE`, `RAG_INCLUDE_VALUE_IN_CONTEXT`). |
 | `RAG_ENABLE_PGM` | `0` | Set `1` to enable the opt-in Discrete Factor Graph & Belief Propagation layer (`solve_beliefs`, `most_uncertain_facts`, `source_reliability`). |
 | `RAG_USE_PGM_IN_RETRIEVAL` | `0` | Set `1` to run lazy bi-temporal-safe query-time subgraph BP on `recall` (`RAG_PGM_MIN_POSTERIOR`, `RAG_INCLUDE_BELIEFS_IN_CONTEXT`). |
+| `RAG_ENABLE_DOMAIN_TRANSFER` | `0` | Set `1` to enable lazy Concept-DAG cross-domain transfer during `predict_value` / `record_outcome` (tunable via `RAG_DOMAIN_TRANSFER_EMBEDDING_THRESHOLD`, `RAG_DOMAIN_TRANSFER_HIERARCHY_DECAY`, `RAG_DOMAIN_TRANSFER_MAX_HOPS`, `RAG_DOMAIN_TRANSFER_HOP_DECAY`). |
 
 ### CLI Commands
 

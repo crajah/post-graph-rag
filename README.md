@@ -12,13 +12,14 @@
 
 Most agent memory stacks are bolted-together museums: a vector DB, a graph DB, a cache, and static facts that never expire, never earn trust, and never fade. `post-graph-rag` replaces the entire stack with **one PostgreSQL + `pgvector` database** powered by [post-graph](https://github.com/crajah/post-graph):
 
-- **Bi-temporal memory with deterministic supersession:** Later documents automatically close contradicted facts without LLM-dated guesswork, while preserving full `as_of` (valid time) and `as_believed_at` (audit time) history.
+- **Bi-temporal memory with deterministic supersession:** Later documents automatically close contradicted facts without LLM-dated guesswork, while preserving full `as_of` (valid time) and `as_believed_at` (audit time) history across chunks, relations, Concept dossiers, and point-in-time `entities_data` vertex snapshots (`v1.30.0`, `0.0%` historical leakage).
 - **Continuous-time Signals:** Entities, relations, concepts, and raw document chunks carry exponentially decaying, bounded (`[-1, 1]`) `trust`, `salience`, `relevance`, or custom signals with bi-temporal, hub-safe ripple propagation and hard `min_signal` filtering.
 - **Predicted vs. Actual Value Learning (`v1.28.0`):** Zero-LLM 3-factor cold-start utility prediction (`V_hat` in 5.4 ms median), immutable PostgreSQL `outcome_events` ledger with scale adapters (`signed`, `unit`, `stars5`), context separation, and attribution-weighted prediction-error credit backpropagation.
 - **Probabilistic Graph Model (`v1.29.0`):** Pure-Python discrete Factor Graphs and damped Loopy Belief Propagation (zero NumPy required) delivering Dawid-Skene latent source reliability (`E[R_d]`), calibrated `posterior_prob` / `entropy_bits` / `conflict_score`, bi-temporal zero-leakage subgraph inference, and counterfactual `query_conditional()`.
+- **Domain-Scoped Transferable Trust (`v1.30.0`):** Concept-DAG and `OntologySpec.disjoint_with` domain transfer (`build_domain_transfer_graph()`, `infer_domain_trust()`) keeping baseline integrity orthogonal to domain competence, transferring smoothly across related domains while enforcing hard `disjoint_with` and `high_stakes_unverified` barriers, coupling per-domain PGM source reliability `R_{p,d}`, and damping empirical transfer factors on prediction misses.
 - **Semantic Concept Overlay & Self-Auditing Ontology:** Acyclic concept DAGs (`is_a`, `part_of`), corpus-grounded dossiers, and PostgreSQL-persisted ontology discovery proposing functional predicates, signatures, and slot audits.
 - **Production governance out of the box:** Batched `source_doc_keys` provenance (zero N+1), `UPDATE`-only zero-`DELETE` document tombstoning for least-privilege PostgreSQL roles, cosine similarity scores on retrieval, and strict `realm`/`space` multi-tenancy.
-- **20-second IDE & agent memory:** [`post-graph-rag-mcp`](post-graph-rag-mcp/) ships **28 MCP tools & 6 resources** for Claude Code, Gemini CLI, Cursor, Windsurf, and VS Code with zero sidecar LLM API keys required.
+- **20-second IDE & agent memory:** [`post-graph-rag-mcp`](post-graph-rag-mcp/) ships **29 MCP tools & 6 resources** for Claude Code, Gemini CLI, Cursor, Windsurf, and VS Code with zero sidecar LLM API keys required.
 
 No separate vector store. No graph engine to operate. One database, one backup, and ACID transactions that span your knowledge graph *and* your application tables.
 
@@ -34,12 +35,13 @@ No separate vector store. No graph engine to operate. One database, one backup, 
 | **Continuous-time decaying Signals & hub-safe ripple** | **Yes** | No | No | No | No |
 | **Predicted vs. Actual Value learning & credit assignment** | **Yes** | No | No | No | No |
 | **Probabilistic Graph Model (Factor Graphs, BP, Dawid-Skene)** | **Yes** | No | No | No | No |
+| **Domain-Scoped Transferable Trust (`disjoint_with`, `R_{p,d}`)** | **Yes** | No | No | No | No |
 | **Semantic Concept DAG overlay & self-auditing ontology** | **Yes** | No | No | No | No |
 | **Batched provenance & zero-`DELETE` tombstoning** | **Yes** | No | No | No | No |
 | **Controlled predicate vocabulary + negation flag** | **Yes** | No | No | No | No |
 | **Hierarchical community detection & summaries** | **Yes** | No | No | No | Yes |
 | **ACID transactions spanning graph & app tables** | **Yes** | No | No | No | No |
-| **28-tool zero-key MCP server (local Postgres + ONNX)** | **Yes** | No | No | No | No |
+| **29-tool zero-key MCP server (local Postgres + ONNX)** | **Yes** | No | No | No | No |
 | **License** | **Apache 2.0** | Apache 2.0 | Apache 2.0 (OSS subset) | MIT | MIT |
 
 ---
@@ -101,6 +103,7 @@ All 10 conversations (**272 sessions**, all **1,986** official questions, nothin
 | **Multi-tenant scale & concurrency** (6 partitions, 150 chunks, 24 concurrent Qs) | 2 realms x 3 spaces | **14.62 QPS**, **`0.0%`** cross-realm/space leak, **`100.0%` Recall@5**, monotonic 3-hop ripple, **`0.000000`** retraction residual across 465 vertices |
 | **Predicted vs. Actual Value learning** (`v1.28.0`, 60 closed-loop trials) | `0.1060` vector NDCG@5, `-0.8567` Top-3 utility | **5.43 ms** median cold-start `predict_value` (**0** LLM calls), **`0.9966` NDCG@5**, **`+0.8833` Top-3 utility**, MAE **`0.7568 -> 0.2527`** (`p = 6.78e-10`), **`0.0%`** tenant leak |
 | **Probabilistic Graph Model & Dawid-Skene BP** (`v1.29.0`, zero NumPy) | Uncalibrated cosine / manual trust | **`11.67 ms`** median (150 vars / 180 factors), **`1.04 s`** (20k vars), **`< 1e-10`** tree exactness, **Brier `< 0.05`**, **ECE `< 0.15`**, automatic poisoned-source `E[R_d] < 0.35`, **`0.0%`** future/tenant leak |
+| **Entity belief-time gating & Domain-Scoped Trust** (`v1.30.0`) | `32.5%` entity-channel belief-time leak | **`0.0%`** historical entity-channel leak via `entities_data` snapshots (`0` extra queries when `as_believed_at=None`); orthogonal integrity vs. competence with hard `disjoint_with` barriers, 2-hop asymmetric-negative walks, domain-coupled PGM `R_{p,d}`, and 29th MCP tool `infer_domain_trust` |
 
 ---
 
@@ -172,6 +175,20 @@ uncertain = await rag.most_uncertain_facts(limit=10, min_conflict=0.3)
 cf = await rag.query_conditional("Who is CFO if filing A is retracted?", evidence={"vertex:documents:filing_a": "0.1"})
 ```
 
+### 🧭 Domain-Scoped Transferable Trust & Entity Belief-Time Hardening (`v1.30.0`)
+
+Built on `post-graph>=1.23.0` (`enable_domain_transfer=False` default, zero new tables, zero overhead when off):
+
+- **Concept-DAG `DomainTransferGraph` (`build_domain_transfer_graph`):** Compiles hard `disjoint_with` barriers (from `concept_associations` and `OntologySpec.disjoint_with`, with automatic downward propagation to `is_a` / `part_of` descendants), lateral overlaps (`overlaps_with`, `relates_to`, `depends_on`), hierarchy attenuation, stakes inheritance, and thresholded embedding fallback.
+- **Orthogonal `infer_domain_trust()` & Value Learning:** Separates baseline personal integrity (`signals["trust"]`) from domain competence (`signals["value_credit:<domain>"]`), supports 2-hop asymmetric-negative endorsement walks, keeps `record_outcome()` target-only (`value_baseline_spillover=0.0`), damps empirical transfer factors on prediction misses, and couples per-domain PGM source reliability `R_{p,d}` in `solve_beliefs(..., use_domain_transfer=True)`.
+- **Zero-leakage entity belief-time gating (`as_believed_at`):** Reconstructs point-in-time entity descriptions from `entities_data` snapshots on historical audit queries (`0.0%` leakage, `0` extra DB queries when `as_believed_at=None`). See [docs/domain-trust.md](docs/domain-trust.md).
+
+```python
+dtg = await rag.build_domain_transfer_graph(domain_stakes={"medical": "high"})
+movies = await rag.infer_domain_trust("Alice", domain="movies", transfer_graph=dtg)
+doctors = await rag.infer_domain_trust("Alice", domain="doctors", transfer_graph=dtg)
+```
+
 ### 🧠 Semantic Concept Overlay & Self-Auditing Ontology
 
 A pay-for-what-you-use conceptual abstraction and schema governance layer above the bi-temporal entity graph:
@@ -233,7 +250,7 @@ answer = await rag.query("Who is the CFO of Calder Industries?")
 
 ## 🔌 Use in Claude, Gemini CLI, Cursor & VS Code in 20 Seconds (MCP)
 
-[`post-graph-rag-mcp`](post-graph-rag-mcp/) exposes **28 MCP tools & 6 resources** over `stdio` and Streamable HTTP. On the interactive path, your assistant supplies triples and keywords while local ONNX embeddings (`fastembed`) run in-process: **zero sidecar LLM API keys required**.
+[`post-graph-rag-mcp`](post-graph-rag-mcp/) exposes **29 MCP tools & 6 resources** over `stdio` and Streamable HTTP. On the interactive path, your assistant supplies triples and keywords while local ONNX embeddings (`fastembed`) run in-process: **zero sidecar LLM API keys required**.
 
 ### Zero-config local Postgres (bundles PostgreSQL 16.2 + `pgvector` via `pgserver`)
 

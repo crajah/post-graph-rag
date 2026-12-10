@@ -1,14 +1,14 @@
 ---
 layout: default
-title: "Using post-graph-rag with Claude, Gemini CLI, Cursor & MCP (v0.3.0)"
-description: "Install and use post-graph-rag-mcp (v0.3.0, 28 tools) in Claude Code, Claude Desktop, Gemini CLI, Cursor, Windsurf, VS Code, and Codex CLI: bi-temporal Graph RAG, Signals, Concepts, Value Learning, and PGM on PostgreSQL + pgvector."
+title: "Using post-graph-rag with Claude, Gemini CLI, Cursor & MCP (v0.4.0)"
+description: "Install and use post-graph-rag-mcp (v0.4.0, 29 tools) in Claude Code, Claude Desktop, Gemini CLI, Cursor, Windsurf, VS Code, and Codex CLI: bi-temporal Graph RAG, Signals, Concepts, Value Learning, PGM, and Domain-Scoped Transferable Trust on PostgreSQL + pgvector."
 ---
 
-# Using `post-graph-rag` with Claude, Gemini CLI, Cursor & MCP (`v0.3.0`, 28 tools)
+# Using `post-graph-rag` with Claude, Gemini CLI, Cursor & MCP (`v0.4.0`, 29 tools)
 
-### Persistent, bi-temporal Graph RAG, Signals, Value Learning, and PGM memory for AI coding assistants on PostgreSQL + `pgvector`
+### Persistent, bi-temporal Graph RAG, Signals, Value Learning, PGM, and Domain-Scoped Transferable Trust memory for AI coding assistants on PostgreSQL + `pgvector`
 
-**[GitHub](https://github.com/crajah/post-graph-rag)** · **[MCP Package on PyPI (`v0.3.0`)](https://pypi.org/project/post-graph-rag-mcp/)** · **[Core Library (`v1.29.0`)](index.html)** · **[Value Learning](value-learning.html)** · **[PGM](pgm.html)** · Apache 2.0
+**[GitHub](https://github.com/crajah/post-graph-rag)** · **[MCP Package on PyPI (`v0.4.0`)](https://pypi.org/project/post-graph-rag-mcp/)** · **[Core Library (`v1.30.0`)](index.html)** · **[Domain Trust](domain-trust.html)** · **[Value Learning](value-learning.html)** · **[PGM](pgm.html)** · Apache 2.0
 
 ---
 
@@ -233,7 +233,7 @@ POSTGRES_URI="postgresql://localhost:5432/postgres" \
 
 ## 3. Using the MCP: Real Session Walkthrough
 
-Once connected, your assistant has **28 tools**, **6 resources**, and **3 prompts**. You talk to it in plain English, and the assistant chooses the right tool automatically.
+Once connected, your assistant has **29 tools**, **6 resources**, and **3 prompts**. You talk to it in plain English, and the assistant chooses the right tool automatically.
 
 ### Step 1 — Record an architectural decision (`remember`)
 
@@ -298,7 +298,7 @@ The assistant calls `ingest_documents(path="./docs/adr", order_by="filename")`.
 
 ## 4. Complete MCP Surface Reference
 
-### 28 Tools
+### 29 Tools
 
 **Core Bi-Temporal Memory (8):**
 
@@ -341,6 +341,12 @@ The assistant calls `ingest_documents(path="./docs/adr", order_by="filename")`.
 | `solve_beliefs` | Compile the space Factor Graph (triples, latent source reliabilities, functional/exclusive mutex constraints, and live Signals), run damped Loopy Belief Propagation, and persist converged marginals in PostgreSQL. |
 | `most_uncertain_facts` | List the highest-entropy and highest-conflict persisted factual claims for human verification or conflict adjudication. |
 | `source_reliability` | Inspect inferred latent reliability `E[R_d]` and uncertainty for one source document (by `doc_key`) or all sources in the space. |
+
+**Opt-In Domain-Scoped Transferable Trust (1, requires `RAG_ENABLE_SIGNALS=1`):**
+
+| Tool | Purpose |
+| :--- | :--- |
+| `infer_domain_trust` | Evaluate orthogonal baseline integrity (`signals["trust"]`) vs. domain-scoped competence (`signals["value_credit:<domain>"]`) for an `entity`, `concept`, or `document` against the stored Concept DAG, `disjoint_with` barriers, stakes guards, and bounded 2-hop endorsement walks. |
 
 ### 6 Resources
 
@@ -402,6 +408,7 @@ By default, `RAG_REALM` is automatically derived from the git repository root (`
 | `RAG_USE_VALUE_IN_RETRIEVAL` | `0` | Set `1` to modulate and filter retrieval by learned value predictions (`RAG_RETRIEVAL_VALUE_WEIGHT`, `RAG_RETRIEVAL_MIN_VALUE`, `RAG_INCLUDE_VALUE_IN_CONTEXT`). |
 | `RAG_ENABLE_PGM` | `0` | Set `1` to enable the opt-in Discrete Factor Graph & Belief Propagation layer (`solve_beliefs`, `most_uncertain_facts`, `source_reliability`). |
 | `RAG_USE_PGM_IN_RETRIEVAL` | `0` | Set `1` to run lazy bi-temporal-safe query-time subgraph BP on `recall` (`RAG_PGM_MIN_POSTERIOR`, `RAG_INCLUDE_BELIEFS_IN_CONTEXT`). |
+| `RAG_ENABLE_DOMAIN_TRANSFER` | `0` | Set `1` to enable lazy Concept-DAG cross-domain transfer during `predict_value` / `record_outcome` (tunable via `RAG_DOMAIN_TRANSFER_EMBEDDING_THRESHOLD`, `RAG_DOMAIN_TRANSFER_HIERARCHY_DECAY`, `RAG_DOMAIN_TRANSFER_MAX_HOPS`, `RAG_DOMAIN_TRANSFER_HOP_DECAY`). |
 
 ---
 

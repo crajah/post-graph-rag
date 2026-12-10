@@ -186,7 +186,7 @@ from post_graph_rag.value import (
     value_credit_channel_name,
 )
 
-__version__ = "1.29.0"
+__version__ = "1.30.0"
 __all__ = [
     "CorpusDelta",
     "RetentionReport",
