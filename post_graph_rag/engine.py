@@ -16,8 +16,16 @@ from post_graph_rag.chunking import make_paragraph_chunker
 from post_graph_rag.communities import default_detector, group_by_community
 from post_graph_rag.concepts import ConceptBuilder, concept_embed_text
 from post_graph_rag.config import RAGConfig, _validate_sync_callback
+from post_graph_rag.decision import (
+    DecisionInput,
+    DecisionVerdict,
+    StakesLossMatrix,
+    evaluate_decision,
+    format_decision_tag,
+)
 from post_graph_rag.domain_trust import (
     DEFAULT_ENDORSEMENT_PREDICATES,
+    VALID_DOMAIN_STAKES,
     DomainTransferGraph,
     DomainTrustReading,
     extract_domain_credit_readings,
@@ -2506,13 +2514,20 @@ class GraphRAG:
             if p.include_value_in_context is not None
             else self.config.include_value_in_context
         )
+        use_decision_effective = (
+            bool(p.use_decision_policy)
+            if p.use_decision_policy is not None
+            else bool(self.config.use_decision_policy)
+        )
         ent_val_map: Dict[str, ValuePrediction] = {}
         rel_val_map: Dict[str, ValuePrediction] = {}
         con_val_map: Dict[str, ValuePrediction] = {}
         doc_val_map: Dict[str, ValuePrediction] = {}
 
-        if value_rerank_active or include_val_ctx:
-            val_ctx = p.value_context
+        if value_rerank_active or include_val_ctx or (
+            use_decision_effective and self.config.enable_value_learning
+        ):
+            val_ctx = p.value_context or (p.decision_domain if use_decision_effective else None)
             val_space = p.space if p.space is not None else self.config.space
             v_ent_ids = [str(v.id) for v, _ in similar_entities]
             for tr in graph_triples:
@@ -2523,22 +2538,23 @@ class GraphRAG:
             v_rel_ids = [
                 str(tr["edge_id"]) for tr in graph_triples if tr.get("edge_id") is not None
             ]
-            v_con_ids = [
-                str(c["concept_id"]) for c in concepts_data if c.get("concept_id") is not None
-            ]
-            v_doc_ids = [str(v.id) for v, _ in similar_docs]
             ent_val_map = await self.store.predict_values_for_ids(
                 "entity", v_ent_ids, context=val_ctx, space=val_space, now=sig_now
             )
             rel_val_map = await self.store.predict_values_for_ids(
                 "relation", v_rel_ids, context=val_ctx, space=val_space, now=sig_now
             )
-            con_val_map = await self.store.predict_values_for_ids(
-                "concept", v_con_ids, context=val_ctx, space=val_space, now=sig_now
-            )
-            doc_val_map = await self.store.predict_values_for_ids(
-                "document", v_doc_ids, context=val_ctx, space=val_space, now=sig_now
-            )
+            if value_rerank_active or include_val_ctx:
+                v_con_ids = [
+                    str(c["concept_id"]) for c in concepts_data if c.get("concept_id") is not None
+                ]
+                v_doc_ids = [str(v.id) for v, _ in similar_docs]
+                con_val_map = await self.store.predict_values_for_ids(
+                    "concept", v_con_ids, context=val_ctx, space=val_space, now=sig_now
+                )
+                doc_val_map = await self.store.predict_values_for_ids(
+                    "document", v_doc_ids, context=val_ctx, space=val_space, now=sig_now
+                )
 
         if value_rerank_active:
             val_weight = (
@@ -2711,6 +2727,7 @@ class GraphRAG:
             if p.use_pgm is not None
             else bool(
                 (self.config.enable_pgm and self.config.use_pgm_in_retrieval)
+                or (use_decision_effective and self.config.enable_pgm)
                 or p.min_posterior_prob is not None
                 or p.pgm_evidence
             )
@@ -2723,6 +2740,126 @@ class GraphRAG:
                 target_space=target_space,
                 now=sig_now,
             )
+
+        # Opt-in Bayesian Decision Policy annotations over retrieved entities and triples.
+        # Completely bypassed (zero extra queries, identical output) when disabled.
+        decision_meta: Optional[Dict[str, Any]] = None
+        if use_decision_effective:
+            dec_domain = p.decision_domain or p.value_context
+            if p.decision_stakes is not None:
+                dec_stakes = str(p.decision_stakes).strip().lower()
+                if dec_stakes not in VALID_DOMAIN_STAKES:
+                    raise ValueError(
+                        f"Invalid decision_stakes {p.decision_stakes!r}. "
+                        f"Expected one of {sorted(VALID_DOMAIN_STAKES)}."
+                    )
+            else:
+                dec_stakes = self.store._resolve_configured_domain_stakes(dec_domain) or "low"
+                if (
+                    dec_stakes == "low"
+                    and dec_domain is not None
+                    and self.config.enable_domain_transfer
+                ):
+                    dtg_dec = await self.store.build_domain_transfer_graph(space=target_space)
+                    dec_stakes = dtg_dec.get_stakes(dec_domain)
+
+            action_counts: Dict[str, int] = {"ACT": 0, "VERIFY": 0, "ABSTAIN": 0}
+            ent_incident_beliefs: Dict[str, List[Tuple[float, float, float]]] = {}
+
+            for tr in graph_triples:
+                eid = str(tr["edge_id"]) if tr.get("edge_id") is not None else ""
+                p_true = float(tr["posterior_prob"]) if tr.get("posterior_prob") is not None else 1.0
+                ent_bits = float(tr.get("entropy_bits") or 0.0)
+                conf = float(tr.get("conflict_score") or 0.0)
+                for key_col in ("src_key", "tgt_key"):
+                    if tr.get(key_col) is not None and tr.get("posterior_prob") is not None:
+                        ent_incident_beliefs.setdefault(str(tr[key_col]), []).append(
+                            (p_true, ent_bits, conf)
+                        )
+
+                rp = rel_val_map.get(eid) if eid else None
+                has_rel_val = rp is not None and (
+                    rp.observation_count > 0
+                    or rp.realized_value is not None
+                    or abs(rp.effective_value) > 1e-9
+                )
+                if has_rel_val and rp is not None:
+                    v_pred = float(rp.effective_value)
+                    v_unc = float(rp.uncertainty)
+                elif use_pgm_effective or tr.get("posterior_prob") is not None:
+                    v_pred = 1.0
+                    v_unc = 0.0
+                elif rp is not None:
+                    v_pred = float(rp.effective_value)
+                    v_unc = float(rp.uncertainty)
+                else:
+                    v_pred = 1.0
+                    v_unc = 0.0
+
+                hs_unv = bool(rp.high_stakes_unverified) if rp is not None else False
+                rel_lbl = f"{tr.get('src_id', '')} --[{tr.get('relation_type', '')}]--> {tr.get('tgt_id', '')}"
+                verdict = evaluate_decision(
+                    DecisionInput(
+                        item_id=f"relation:{eid or rel_lbl}",
+                        label=rel_lbl,
+                        domain=dec_domain,
+                        stakes=dec_stakes,
+                        posterior_prob=max(0.0, min(1.0, p_true)),
+                        entropy_bits=max(0.0, ent_bits),
+                        conflict_score=max(0.0, min(1.0, conf)),
+                        predicted_value=max(-1.0, min(1.0, v_pred)),
+                        value_uncertainty=max(0.0, v_unc),
+                        high_stakes_unverified=hs_unv,
+                    )
+                )
+                tr["decision"] = verdict.to_dict()
+                action_counts[verdict.action] = action_counts.get(verdict.action, 0) + 1
+
+            for (v, _dist), item in zip(similar_entities, formatted_entities):
+                vid_str = str(v.id)
+                inc = ent_incident_beliefs.get(vid_str)
+                if inc:
+                    p_true = sum(x[0] for x in inc) / len(inc)
+                    ent_bits = max(x[1] for x in inc)
+                    conf = max(x[2] for x in inc)
+                else:
+                    p_true, ent_bits, conf = 1.0, 0.0, 0.0
+                vp = ent_val_map.get(vid_str)
+                if vp is not None:
+                    v_pred = float(vp.effective_value)
+                    v_unc = float(vp.uncertainty)
+                    hs_unv = bool(vp.high_stakes_unverified)
+                elif inc:
+                    v_pred = 1.0
+                    v_unc = 0.0
+                    hs_unv = False
+                else:
+                    v_pred = 0.0
+                    v_unc = 0.0
+                    hs_unv = False
+                verdict = evaluate_decision(
+                    DecisionInput(
+                        item_id=f"entity:{vid_str}",
+                        label=str(item.get("entity_name") or vid_str),
+                        domain=dec_domain,
+                        stakes=dec_stakes,
+                        posterior_prob=max(0.0, min(1.0, p_true)),
+                        entropy_bits=max(0.0, ent_bits),
+                        conflict_score=max(0.0, min(1.0, conf)),
+                        predicted_value=max(-1.0, min(1.0, v_pred)),
+                        value_uncertainty=max(0.0, v_unc),
+                        high_stakes_unverified=hs_unv,
+                    )
+                )
+                item["decision"] = verdict.to_dict()
+                action_counts[verdict.action] = action_counts.get(verdict.action, 0) + 1
+
+            decision_meta = {
+                "enabled": True,
+                "domain": dec_domain,
+                "stakes": dec_stakes,
+                "action_counts": action_counts,
+            }
 
         formatted_chunks = []
         for v, _dist in similar_docs:
@@ -2791,6 +2928,8 @@ class GraphRAG:
         }
         if pgm_meta is not None:
             metadata_out["pgm"] = pgm_meta
+        if decision_meta is not None:
+            metadata_out["decision_policy"] = decision_meta
 
         return {
             "status": "success",
@@ -3521,7 +3660,7 @@ class GraphRAG:
         ]
         entity_passages = [
             f"- Entity {e['entity_name']} ({e['entity_type']}){format_signal_tag(e.get('signals'))}"
-            f"{format_value_tag(e.get('value'))}: "
+            f"{format_value_tag(e.get('value'))}{format_decision_tag(e.get('decision'))}: "
             f"{e['description']}"
             for e in data["entities"]
         ]
@@ -3569,7 +3708,8 @@ class GraphRAG:
         triple_passages = [
             f"- ({r['src_id']}) --[{'NOT ' if r.get('negated') else ''}{r['relation_type']}"
             f" (weight={r['weight']})]--> ({r['tgt_id']}){_validity(r)}"
-            f"{format_signal_tag(r.get('signals'))}{format_value_tag(r.get('value'))}{_belief_tag(r)}: {r['description']}"
+            f"{format_signal_tag(r.get('signals'))}{format_value_tag(r.get('value'))}"
+            f"{_belief_tag(r)}{format_decision_tag(r.get('decision'))}: {r['description']}"
             for r in data["relationships"]
         ]
 
@@ -4081,7 +4221,7 @@ Reference Document List:
         ]
         entity_passages = [
             f"- {e['entity_name']} ({e.get('entity_type', 'Concept')}){format_signal_tag(e.get('signals'))}"
-            f"{format_value_tag(e.get('value'))}: "
+            f"{format_value_tag(e.get('value'))}{format_decision_tag(e.get('decision'))}: "
             f"{e.get('description', '')}"
             for e in merged_entities
         ]
@@ -4095,7 +4235,8 @@ Reference Document List:
             neg = " [NEGATED]" if r.get("negated") else ""
             triple_passages.append(
                 f"- ({r['src_id']}) --[{r['relation_type']}]{neg}--> ({r['tgt_id']}){period}"
-                f"{format_signal_tag(r.get('signals'))}{format_value_tag(r.get('value'))}: {r.get('description', '')}"
+                f"{format_signal_tag(r.get('signals'))}{format_value_tag(r.get('value'))}"
+                f"{format_decision_tag(r.get('decision'))}: {r.get('description', '')}"
             )
         community_passages = [
             f"- {c.get('title')}: {c.get('summary', '')}" for c in merged_comms
@@ -4870,6 +5011,8 @@ Reference Document List:
         w_concept_graph: float = DEFAULT_W_CONCEPT_GRAPH,
         w_knn: float = DEFAULT_W_KNN,
         prior_precision: float = DEFAULT_PRIOR_PRECISION,
+        prior_mean: Optional[float] = None,
+        use_empirical_bayes_prior: Optional[bool] = None,
         domain_transfer_graph: Optional[DomainTransferGraph] = None,
         use_domain_transfer: Optional[bool] = None,
         endorsement_predicates: Sequence[str] = DEFAULT_ENDORSEMENT_PREDICATES,
@@ -4888,6 +5031,8 @@ Reference Document List:
             w_concept_graph=w_concept_graph,
             w_knn=w_knn,
             prior_precision=prior_precision,
+            prior_mean=prior_mean,
+            use_empirical_bayes_prior=use_empirical_bayes_prior,
             domain_transfer_graph=domain_transfer_graph,
             use_domain_transfer=use_domain_transfer,
             endorsement_predicates=endorsement_predicates,
@@ -5488,3 +5633,103 @@ Reference Document List:
             pgm_evidence=dict(evidence),
         )
         return await self.query(question, param=cond_param)
+
+    # ------------------------------------------ opt-in Bayesian Decision Layer
+
+    async def decide(
+        self,
+        target_id_or_name: Union[str, int],
+        *,
+        kind: str = "entity",
+        domain: Optional[str] = None,
+        stakes: Optional[str] = None,
+        space: Optional[str] = None,
+        transfer_graph: Optional[DomainTransferGraph] = None,
+        loss_matrices: Optional[Mapping[str, StakesLossMatrix]] = None,
+        use_pgm: Optional[bool] = None,
+        use_value_learning: Optional[bool] = None,
+        use_domain_transfer: Optional[bool] = None,
+        now: Optional[datetime] = None,
+    ) -> DecisionVerdict:
+        """Compute Bayes-optimal ``ACT`` / ``VERIFY`` / ``ABSTAIN`` verdict for a stored target."""
+        return await self.store.decide(
+            target_id_or_name,
+            kind=kind,
+            domain=domain,
+            stakes=stakes,
+            space=space,
+            transfer_graph=transfer_graph,
+            loss_matrices=loss_matrices,
+            use_pgm=use_pgm,
+            use_value_learning=use_value_learning,
+            use_domain_transfer=use_domain_transfer,
+            now=now,
+        )
+
+    async def plan_verifications(
+        self,
+        *,
+        candidates: Optional[Sequence[Union[str, int, Tuple[Union[str, int], str], Mapping[str, Any]]]] = None,
+        domain: Optional[str] = None,
+        stakes: Optional[str] = None,
+        budget: int = 5,
+        space: Optional[str] = None,
+        transfer_graph: Optional[DomainTransferGraph] = None,
+        loss_matrices: Optional[Mapping[str, StakesLossMatrix]] = None,
+        include_zero_voi: bool = False,
+        use_pgm: Optional[bool] = None,
+        use_value_learning: Optional[bool] = None,
+        use_domain_transfer: Optional[bool] = None,
+        now: Optional[datetime] = None,
+    ) -> List[DecisionVerdict]:
+        """Rank candidates or top uncertain persisted PGM facts by net Value of Information."""
+        if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
+            raise ValueError(f"budget must be an integer >= 0, got {budget!r}.")
+        if budget == 0:
+            return []
+
+        if candidates is not None:
+            return await self.store.plan_verifications(
+                candidates=candidates,
+                domain=domain,
+                stakes=stakes,
+                budget=budget,
+                space=space,
+                transfer_graph=transfer_graph,
+                loss_matrices=loss_matrices,
+                include_zero_voi=include_zero_voi,
+                use_pgm=use_pgm,
+                use_value_learning=use_value_learning,
+                use_domain_transfer=use_domain_transfer,
+                now=now,
+            )
+
+        facts = await self.most_uncertain_facts(
+            limit=max(20, budget * 4),
+            space=space,
+        )
+        eff_pgm = True if use_pgm is None else use_pgm
+        verdicts: List[DecisionVerdict] = []
+        for fact in facts:
+            eid = fact.get("edge_id")
+            if not eid:
+                continue
+            verdict = await self.decide(
+                eid,
+                kind="relation",
+                domain=domain,
+                stakes=stakes,
+                space=space,
+                transfer_graph=transfer_graph,
+                loss_matrices=loss_matrices,
+                use_pgm=eff_pgm,
+                use_value_learning=use_value_learning,
+                use_domain_transfer=use_domain_transfer,
+                now=now,
+            )
+            verdicts.append(verdict)
+
+        if not include_zero_voi:
+            verdicts = [v for v in verdicts if v.net_voi > 0.0]
+        verdicts.sort(key=lambda v: (-v.net_voi, -v.evpi, v.item_id))
+        return verdicts[:budget]
