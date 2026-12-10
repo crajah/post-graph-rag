@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import re
+from copy import copy as _shallow_copy
 from dataclasses import replace as _dc_replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
@@ -145,11 +146,119 @@ def _parse_instant(value):
     """An ISO instant as an aware datetime, or None when unparseable."""
     if not value:
         return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
     try:
         dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except (TypeError, ValueError):
         return None
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _vertex_belief_created_at(vertex) -> Optional[datetime]:
+    """Resolve a vertex's belief-time creation instant.
+
+    Prefers an explicit ISO belief stamp in payload (``first_seen_at`` or
+    ``t_created``) when present and parseable, falling back to the database
+    row creation clock ``vertex.created_at``.
+    """
+    payload = getattr(vertex, "payload", None)
+    if isinstance(payload, dict):
+        for key in ("first_seen_at", "t_created"):
+            raw = payload.get(key)
+            if raw:
+                parsed = _parse_instant(raw)
+                if parsed is not None:
+                    return parsed
+    created = getattr(vertex, "created_at", None)
+    if created is None:
+        return None
+    return _parse_instant(created)
+
+
+def _vertex_has_explicit_belief_created_at(vertex) -> bool:
+    """Whether *vertex* carries a parseable explicit belief creation stamp in payload."""
+    payload = getattr(vertex, "payload", None)
+    if not isinstance(payload, dict):
+        return False
+    for key in ("first_seen_at", "t_created"):
+        raw = payload.get(key)
+        if raw and _parse_instant(raw) is not None:
+            return True
+    return False
+
+
+def _vertex_belief_updated_at(vertex) -> Optional[datetime]:
+    """Resolve the latest instant at which *vertex* may have been mutated."""
+    candidates: List[datetime] = []
+    payload = getattr(vertex, "payload", None)
+    if isinstance(payload, dict):
+        for key in ("last_believed_at", "updated_at"):
+            raw = payload.get(key)
+            if raw:
+                parsed = _parse_instant(raw)
+                if parsed is not None:
+                    candidates.append(parsed)
+    updated = getattr(vertex, "updated_at", None)
+    if updated is not None:
+        parsed_upd = _parse_instant(updated)
+        if parsed_upd is not None:
+            candidates.append(parsed_upd)
+    if not candidates:
+        return None
+    return max(candidates)
+
+
+def _copy_vertex_with_payload(vertex: Any, new_payload: Dict[str, Any]) -> Any:
+    """Return a shallow copy of *vertex* carrying *new_payload* without mutating the original."""
+    if isinstance(vertex, Vertex):
+        return _dc_replace(vertex, payload=new_payload)
+    cloned = _shallow_copy(vertex)
+    cloned.payload = new_payload
+    return cloned
+
+
+def _select_entity_snapshot_at(
+    records: Sequence[Any],
+    cutoff: datetime,
+    payload: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Select the newest entity snapshot at or before *cutoff*.
+
+    Checks append-only ``entities_data`` ``DataRecord`` rows first, then falls
+    back to an optional inline ``description_history`` list inside *payload*.
+    """
+    eligible: List[Tuple[datetime, int, Dict[str, Any]]] = []
+    for idx, rec in enumerate(records or ()):
+        rec_ts = _parse_instant(getattr(rec, "timestamp", None))
+        rec_payload = getattr(rec, "payload", None)
+        if rec_ts is not None and rec_ts <= cutoff and isinstance(rec_payload, dict):
+            raw_did = getattr(rec, "data_id", None)
+            try:
+                did_int = int(raw_did) if raw_did is not None else -idx
+            except (TypeError, ValueError):
+                did_int = -idx
+            eligible.append((rec_ts, did_int, rec_payload))
+    if eligible:
+        eligible.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return eligible[0][2]
+
+    if isinstance(payload, dict):
+        inline = payload.get("description_history")
+        if isinstance(inline, list):
+            inline_eligible: List[Tuple[datetime, int, Dict[str, Any]]] = []
+            for idx, entry in enumerate(inline):
+                if not isinstance(entry, dict):
+                    continue
+                ts = _parse_instant(
+                    entry.get("timestamp") or entry.get("t_created") or entry.get("at")
+                )
+                if ts is not None and ts <= cutoff:
+                    inline_eligible.append((ts, idx, entry))
+            if inline_eligible:
+                inline_eligible.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                return inline_eligible[0][2]
+    return None
 
 
 def _created_at_or_before(vertex, cutoff) -> bool:
@@ -158,11 +267,9 @@ def _created_at_or_before(vertex, cutoff) -> bool:
     Keeping unstamped rows is deliberate: a missing timestamp is unknown, not
     "after", and silently dropping evidence would be the worse error.
     """
-    created = getattr(vertex, "created_at", None)
+    created = _vertex_belief_created_at(vertex)
     if created is None:
         return True
-    if created.tzinfo is None:
-        created = created.replace(tzinfo=timezone.utc)
     return created <= cutoff
 
 
@@ -953,6 +1060,9 @@ class GraphRAG:
         # reported instead, and a re-index restores what they cost.
         structure_errors: List[BaseException] = []
 
+        raw_doc_t_created = (meta_obj.extra or {}).get("t_created")
+        doc_believed_at = _parse_instant(raw_doc_t_created) if raw_doc_t_created else None
+
         entity_vertex_map: Dict[str, Vertex] = {}
         for entity, emb in zip(extraction.entities, prepared["entity_embs"]):
             try:
@@ -963,6 +1073,7 @@ class GraphRAG:
                     embedding=emb,
                     space=target_space,
                     aliases=entity.aliases,
+                    believed_at=doc_believed_at,
                 )
             except Exception as e:
                 structure_errors.append(e)
@@ -975,7 +1086,12 @@ class GraphRAG:
             if name.lower() not in entity_vertex_map:
                 try:
                     entity_vertex_map[name.lower()] = await self.store.upsert_entity(
-                        name, "Concept", "", emb, space=target_space
+                        name,
+                        "Concept",
+                        "",
+                        emb,
+                        space=target_space,
+                        believed_at=doc_believed_at,
                     )
                 except Exception as e:
                     structure_errors.append(e)
@@ -994,6 +1110,7 @@ class GraphRAG:
                     negated=triple.negated, confidence=triple.confidence,
                     valid_from=triple.valid_from, valid_to=triple.valid_to,
                     source_chunk=doc_vertex.id,
+                    t_created=doc_believed_at,
                 )
             except Exception as e:
                 structure_errors.append(e)
@@ -1916,6 +2033,80 @@ class GraphRAG:
 
     # --------------------------------------------------------------- retrieval
 
+    async def _filter_entities_as_believed_at(
+        self,
+        entity_pairs: Sequence[Tuple[Any, float]],
+        cutoff: datetime,
+        *,
+        space: Optional[str] = None,
+        cache: Optional[Dict[str, Optional[Any]]] = None,
+    ) -> List[Tuple[Any, float]]:
+        """Gate entity vertices by belief-time *cutoff* and reconstruct historical payloads.
+
+        Excludes entities first introduced strictly after *cutoff* (using explicit
+        belief creation stamps, ``Vertex.created_at``, and for unstamped legacy
+        vertices, live mentioning ``documents`` via post-graph ``doc_mentions``).
+        For surviving entities mutated after *cutoff*, reconstructs their
+        pre-cutoff ``name``, ``type``, ``description``, and ``aliases`` from
+        post-graph's append-only ``entities_data`` history so post-cutoff prose
+        never leaks into historical prompts.
+        """
+        if not entity_pairs:
+            return []
+
+        resolved_cache = cache if cache is not None else {}
+        kept: List[Tuple[Any, float]] = []
+
+        for vertex, dist in entity_pairs:
+            vid = str(getattr(vertex, "id", ""))
+            if vid and vid in resolved_cache:
+                cached_v = resolved_cache[vid]
+                if cached_v is not None:
+                    kept.append((cached_v, dist))
+                continue
+
+            v_created = _vertex_belief_created_at(vertex)
+            existed = True
+            if v_created is not None and v_created > cutoff:
+                existed = False
+                if vid and not _vertex_has_explicit_belief_created_at(vertex):
+                    mention_docs = await self.store.get_entity_mentioning_documents(
+                        vid, space=space
+                    )
+                    for doc_v in mention_docs:
+                        doc_created = _vertex_belief_created_at(doc_v)
+                        if doc_created is not None and doc_created <= cutoff:
+                            existed = True
+                            break
+
+            if not existed:
+                if vid:
+                    resolved_cache[vid] = None
+                continue
+
+            reconstructed = vertex
+            v_updated = _vertex_belief_updated_at(vertex)
+            payload = getattr(vertex, "payload", None)
+            needs_history = (
+                (v_updated is not None and v_updated > cutoff)
+                or (isinstance(payload, dict) and bool(payload.get("description_history")))
+            )
+            if needs_history and vid:
+                history = await self.store.get_entity_history(vid)
+                snap = _select_entity_snapshot_at(history, cutoff, payload=payload)
+                if snap is not None and isinstance(payload, dict):
+                    merged_payload = dict(payload)
+                    for field_key in ("name", "type", "description", "aliases"):
+                        if field_key in snap and snap[field_key] is not None:
+                            merged_payload[field_key] = snap[field_key]
+                    reconstructed = _copy_vertex_with_payload(vertex, merged_payload)
+
+            if vid:
+                resolved_cache[vid] = reconstructed
+            kept.append((reconstructed, dist))
+
+        return kept
+
     async def query_data(self, question: str, param: Optional[QueryParam] = None) -> Dict[str, Any]:
         """Structured data retrieval API: returns raw retrieved entities, relationships, chunks, and metadata without LLM synthesis."""
         p = param or QueryParam()
@@ -1962,10 +2153,29 @@ class GraphRAG:
         relation_lexical: List[Dict[str, Any]] = []
         node_distances: Dict[str, int] = {}
 
+        # Parse belief-time cutoff once. When None (including when
+        # as_believed_at is omitted), every entity and document retrieval path
+        # below takes the exact existing fast path with zero extra queries.
+        believed_cutoff = _parse_instant(p.as_believed_at) if p.as_believed_at else None
+        entity_belief_cache: Dict[str, Optional[Any]] = {}
+
         if mode in ENTITY_MODES:
-            similar_entities = await self.store.search_similar_entities(
-                entity_vec, top_k=p.top_k, space=target_space
-            )
+            if believed_cutoff is not None:
+                ent_fetch_k = min(max(p.top_k * 4, 20), 200)
+                raw_entities = await self.store.search_similar_entities(
+                    entity_vec, top_k=ent_fetch_k, space=target_space
+                )
+                gated_entities = await self._filter_entities_as_believed_at(
+                    raw_entities,
+                    believed_cutoff,
+                    space=target_space,
+                    cache=entity_belief_cache,
+                )
+                similar_entities = gated_entities[: p.top_k]
+            else:
+                similar_entities = await self.store.search_similar_entities(
+                    entity_vec, top_k=p.top_k, space=target_space
+                )
             if p.subqueries:
                 # Each subquery seeds its own entity search; the walks then run
                 # from the union. A question comparing two events embeds as one
@@ -1974,17 +2184,42 @@ class GraphRAG:
                 # id keeping the better score.
                 seen = {v.id: (v, d) for v, d in similar_entities}
                 per_sub = max(4, p.top_k // max(1, len(p.subqueries)))
+                sub_fetch_k = (
+                    min(max(per_sub * 4, 16), 100)
+                    if believed_cutoff is not None
+                    else per_sub
+                )
                 for sub in p.subqueries:
                     sub_vec = await self.llm.get_embedding(sub)
-                    for v, dist in await self.store.search_similar_entities(
-                            sub_vec, top_k=per_sub, space=target_space):
+                    sub_hits = await self.store.search_similar_entities(
+                        sub_vec, top_k=sub_fetch_k, space=target_space
+                    )
+                    if believed_cutoff is not None:
+                        sub_hits = (
+                            await self._filter_entities_as_believed_at(
+                                sub_hits,
+                                believed_cutoff,
+                                space=target_space,
+                                cache=entity_belief_cache,
+                            )
+                        )[:per_sub]
+                    for v, dist in sub_hits:
                         if v.id not in seen or dist < seen[v.id][1]:
                             seen[v.id] = (v, dist)
                 similar_entities = list(seen.values())
         if mode in DOCUMENT_MODES:
-            similar_docs = await self.store.search_similar_documents(
-                query_vec, top_k=p.top_k, space=target_space
-            )
+            if believed_cutoff is not None:
+                doc_fetch_k = min(max(p.top_k * 4, 20), 200)
+                raw_docs = await self.store.search_similar_documents(
+                    query_vec, top_k=doc_fetch_k, space=target_space
+                )
+                similar_docs = [
+                    (v, d) for v, d in raw_docs if _created_at_or_before(v, believed_cutoff)
+                ][: p.top_k]
+            else:
+                similar_docs = await self.store.search_similar_documents(
+                    query_vec, top_k=p.top_k, space=target_space
+                )
 
         if mode in ENTITY_MODES:
             max_hops = p.max_hops if p.max_hops is not None else self.config.max_hops
@@ -2057,12 +2292,21 @@ class GraphRAG:
             # of the query's wording, including passages in other documents.
             if self.config.expand_chunks_via_mentions and similar_entities and mode in DOCUMENT_MODES:
                 have = [v.id for v, _ in similar_docs]
+                mention_limit = (
+                    min(max(p.top_k * 4, 20), 200)
+                    if believed_cutoff is not None
+                    else p.top_k
+                )
                 extra = await self.store.find_chunks_mentioning(
                     [v.id for v, _ in similar_entities],
-                    limit=p.top_k,
+                    limit=mention_limit,
                     space=target_space,
                     exclude_ids=have,
                 )
+                if believed_cutoff is not None:
+                    extra = [
+                        v for v in extra if _created_at_or_before(v, believed_cutoff)
+                    ][: p.top_k]
                 similar_docs.extend((v, 1.0) for v in extra)
 
         communities: List[Dict[str, Any]] = []
@@ -2083,6 +2327,8 @@ class GraphRAG:
                 target_space=target_space,
                 matched_entity_ids=[str(v.id) for v, _ in similar_entities],
                 direction=direction,
+                believed_cutoff=believed_cutoff,
+                entity_belief_cache=entity_belief_cache,
             )
             if bridged_entities:
                 have_eids = {str(v.id) for v, _ in similar_entities}
@@ -2356,16 +2602,28 @@ class GraphRAG:
                 scored_docs.sort(key=lambda item: (item[0], item[1]), reverse=True)
                 similar_docs = [(v, dist) for _, _, v, dist in scored_docs]
 
-        if p.as_believed_at:
-            # Belief time governs the document channel too. Filtering only the
-            # relations left post-watermark text in the answer, so "what did we
-            # believe in March" could quote an April restatement -- the audit
-            # guarantee failing precisely where it is relied upon. Chunk rows
-            # carry the belief clock in created_at.
-            cutoff = _parse_instant(p.as_believed_at)
-            if cutoff is not None:
-                similar_docs = [(v, d) for v, d in similar_docs
-                                if _created_at_or_before(v, cutoff)]
+        if believed_cutoff is not None:
+            # Belief time governs both the document and entity channels.
+            # Filtering only relations left post-watermark text and post-cutoff
+            # entities in the answer, breaking point-in-time audit guarantees.
+            similar_docs = [
+                (v, d) for v, d in similar_docs
+                if _created_at_or_before(v, believed_cutoff)
+            ]
+            # Sync reconstructed historical names onto surviving triples when an
+            # endpoint vertex was renamed after cutoff.
+            if entity_belief_cache and graph_triples:
+                for tr in graph_triples:
+                    src_v = entity_belief_cache.get(str(tr.get("src_key") or ""))
+                    if src_v is not None:
+                        hist_src = (src_v.payload or {}).get("name")
+                        if hist_src:
+                            tr["src_id"] = hist_src
+                    tgt_v = entity_belief_cache.get(str(tr.get("tgt_key") or ""))
+                    if tgt_v is not None:
+                        hist_tgt = (tgt_v.payload or {}).get("name")
+                        if hist_tgt:
+                            tr["tgt_id"] = hist_tgt
 
         include_prov = (
             p.include_provenance
@@ -2550,6 +2808,8 @@ class GraphRAG:
         target_space: str,
         matched_entity_ids: Sequence[str],
         direction: str,
+        believed_cutoff: Optional[datetime] = None,
+        entity_belief_cache: Optional[Dict[str, Optional[Any]]] = None,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Vertex]]:
         """Retrieve matching Concepts, bridge down to grounded evidence, and enforce temporal safety."""
         is_temporal = bool(p.as_of or p.as_believed_at)
@@ -2691,12 +2951,21 @@ class GraphRAG:
                 vertex_ids=sorted(bridged_entity_ids),
                 include_embedding=False,
             )
+            data_space = self.store.resolve_concept_data_space(target_space)
+            if believed_cutoff is not None and bridged_entities:
+                gated_bridged = await self._filter_entities_as_believed_at(
+                    [(bv, 0.5) for bv in bridged_entities],
+                    believed_cutoff,
+                    space=data_space,
+                    cache=entity_belief_cache,
+                )
+                bridged_entities = [bv for bv, _ in gated_bridged]
             walk_as_of = None if is_temporal else p.as_of
             for bv in bridged_entities:
                 for edge, source, target, hops in await self.store.get_neighborhood(
                     bv.id,
                     max_hops=1,
-                    space=self.store.resolve_concept_data_space(target_space),
+                    space=data_space,
                     as_of=walk_as_of,
                     include_superseded=walk_include_superseded,
                     max_edges=max(10, self.config.max_relation_edges // 2),
@@ -3548,6 +3817,7 @@ Reference Document List:
             if not new_names:
                 return 0, 0
 
+            believed_cutoff = _parse_instant(p.as_believed_at) if p.as_believed_at else None
             found_ids: List[str] = []
             for nm in new_names:
                 try:
@@ -3556,6 +3826,15 @@ Reference Document List:
                     v = None
                 if v is None:
                     continue
+                if believed_cutoff is not None:
+                    gated = await self._filter_entities_as_believed_at(
+                        [(v, 0.0)],
+                        believed_cutoff,
+                        space=target_space,
+                    )
+                    if not gated:
+                        continue
+                    v = gated[0][0]
                 found_ids.append(str(v.id))
                 ename = str(v.payload.get("name") or nm)
                 if ename.lower() not in entities_by_key:
@@ -3613,6 +3892,8 @@ Reference Document List:
                 except Exception:
                     mention_docs = []
                 for dv in mention_docs:
+                    if believed_cutoff is not None and not _created_at_or_before(dv, believed_cutoff):
+                        continue
                     cid = str(dv.id)
                     if cid not in chunks_by_id:
                         chunks_by_id[cid] = {
