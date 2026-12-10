@@ -767,6 +767,12 @@ class OntologyApplier:
             slots_applied += 1
 
         disjoint_applied = 0
+        disjoint_pairs_list: List[List[str]] = [
+            sorted(str(x).strip() for x in pair)
+            for pair in (spec.disjoint_with or ())
+            if isinstance(pair, (list, tuple)) and len(pair) == 2
+        ]
+        disjoint_pair_keys = {(p[0].lower(), p[1].lower()) for p in disjoint_pairs_list}
         for dp in proposal.disjointness:
             if not _admit(dp):
                 continue
@@ -783,6 +789,13 @@ class OntologyApplier:
                 origin="induced",
                 space=space,
             )
+            name_a = str((va.payload or {}).get("name") or dp.concept_a).strip()
+            name_b = str((vb.payload or {}).get("name") or dp.concept_b).strip()
+            pair_sorted = sorted([name_a, name_b])
+            pair_key = (pair_sorted[0].lower(), pair_sorted[1].lower())
+            if pair_key not in disjoint_pair_keys:
+                disjoint_pair_keys.add(pair_key)
+                disjoint_pairs_list.append(pair_sorted)
             disjoint_applied += 1
 
         signatures = dict(spec.predicate_signatures)
@@ -924,6 +937,7 @@ class OntologyApplier:
             exclusive_predicate_groups=excl_groups,
             predicate_vocabulary=vocab,
             predicate_signatures=signatures,
+            disjoint_with=disjoint_pairs_list,
             applied_proposals=(list(spec.applied_proposals) + [applied_record])[-50:],
         )
         saved_spec = await self.store.save_ontology_spec(updated_spec, space=space)

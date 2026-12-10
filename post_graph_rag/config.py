@@ -708,6 +708,27 @@ class RAGConfig:
         default_factory=lambda: int(_env("RAG_PGM_MAX_ITER", "30"))
     )
 
+    # Opt-in Domain-Scoped Transferable Trust over Concept DAG + OntologySpec.
+    # Strictly disabled by default (enable_domain_transfer=False) so existing
+    # Value Learning, Signals, PGM, and retrieval remain bit-for-bit unchanged.
+    enable_domain_transfer: bool = field(
+        default_factory=lambda: _env("RAG_ENABLE_DOMAIN_TRANSFER", "0").lower()
+        in ("1", "true", "yes")
+    )
+    domain_transfer_embedding_threshold: float = field(
+        default_factory=lambda: float(_env("RAG_DOMAIN_TRANSFER_EMBEDDING_THRESHOLD", "0.65"))
+    )
+    domain_transfer_hierarchy_decay: float = field(
+        default_factory=lambda: float(_env("RAG_DOMAIN_TRANSFER_HIERARCHY_DECAY", "0.6"))
+    )
+    domain_transfer_max_hops: int = field(
+        default_factory=lambda: int(_env("RAG_DOMAIN_TRANSFER_MAX_HOPS", "2"))
+    )
+    domain_transfer_hop_decay: float = field(
+        default_factory=lambda: float(_env("RAG_DOMAIN_TRANSFER_HOP_DECAY", "0.5"))
+    )
+    domain_stakes: Dict[str, str] = field(default_factory=dict)
+
     def __post_init__(self) -> None:
         _validate_sync_callback(self.on_usage, "on_usage")
         _validate_sync_callback(self.on_wire_bytes, "on_wire_bytes")

@@ -6,7 +6,7 @@ import logging
 import math
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from post_graph import (
     RESERVED_SPACE_ALL,
@@ -23,6 +23,15 @@ from post_graph import (
 )
 
 from post_graph_rag.config import RAGConfig, _validate_sync_callback
+from post_graph_rag.domain_trust import (
+    DEFAULT_ENDORSEMENT_PREDICATES,
+    DomainTransferGraph,
+    DomainTrustReading,
+    build_domain_transfer_graph_from_records,
+    collect_transferred_source_domains,
+    evaluate_domain_trust,
+    merge_chunk_signals,
+)
 from post_graph_rag.errors import SchemaError
 from post_graph_rag.extractor import date_sort_key, normalise_predicate
 from post_graph_rag.models import (
@@ -5958,6 +5967,8 @@ class RAGGraphStore:
         context: Optional[str],
         eff_space: str,
         ts_now: datetime,
+        domain_transfer_graph: Optional[DomainTransferGraph] = None,
+        source_readings_out: Optional[List[Tuple[str, DomainTrustReading]]] = None,
     ) -> List[Tuple[AttributionContributor, float, bool]]:
         """Build Factor 1 source contributors with source-level continuous-time credit aggregation."""
         active_docs = [v for v in doc_vertices if self._is_doc_active(v)]
@@ -5967,6 +5978,7 @@ class RAGGraphStore:
         items: List[Tuple[AttributionContributor, float, bool]] = []
         seen_sources: Set[str] = set()
         seen_doc_ids: Set[str] = set()
+        use_dt = domain_transfer_graph is not None and context is not None
 
         for dv in active_docs:
             did = str(dv.id)
@@ -5993,13 +6005,44 @@ class RAGGraphStore:
                 )
                 active_siblings = [s for s in siblings if self._is_doc_active(s)]
                 sig_list = [s.signals for s in active_siblings] if active_siblings else [dv.signals]
-                score, informed = aggregate_source_chunks_credit(
-                    sig_list, context=context, now=ts_now
-                )
+                if use_dt:
+                    assert domain_transfer_graph is not None and context is not None
+                    merged_sig = merge_chunk_signals(sig_list, now=ts_now)
+                    reading = evaluate_domain_trust(
+                        merged_sig,
+                        context,
+                        domain_transfer_graph,
+                        now=ts_now,
+                        target_table="documents",
+                        target_id=did,
+                    )
+                    score = reading.effective_trust
+                    informed = reading.has_direct_evidence or reading.has_transferred_evidence
+                    if source_readings_out is not None:
+                        source_readings_out.append((label, reading))
+                else:
+                    score, informed = aggregate_source_chunks_credit(
+                        sig_list, context=context, now=ts_now
+                    )
             else:
-                score, informed = evaluate_contributor_credit(
-                    dv.signals, context=context, now=ts_now, include_trust=True
-                )
+                if use_dt:
+                    assert domain_transfer_graph is not None and context is not None
+                    reading = evaluate_domain_trust(
+                        dv.signals,
+                        context,
+                        domain_transfer_graph,
+                        now=ts_now,
+                        target_table="documents",
+                        target_id=did,
+                    )
+                    score = reading.effective_trust
+                    informed = reading.has_direct_evidence or reading.has_transferred_evidence
+                    if source_readings_out is not None:
+                        source_readings_out.append((label, reading))
+                else:
+                    score, informed = evaluate_contributor_credit(
+                        dv.signals, context=context, now=ts_now, include_trust=True
+                    )
 
             items.append(
                 (
@@ -6015,6 +6058,125 @@ class RAGGraphStore:
                 )
             )
         return items
+
+    async def build_domain_transfer_graph(
+        self,
+        *,
+        space: Optional[str] = None,
+        include_embeddings: bool = True,
+        domain_stakes: Optional[Mapping[str, str]] = None,
+        embedding_threshold: Optional[float] = None,
+        hierarchy_decay: Optional[float] = None,
+        base_graph: Optional[DomainTransferGraph] = None,
+    ) -> DomainTransferGraph:
+        """Build a ``DomainTransferGraph`` from stored Concepts, DAG edges, and OntologySpec."""
+        eff_space = space if space is not None else self.space
+        eff_tau = (
+            float(embedding_threshold)
+            if embedding_threshold is not None
+            else float(self.config.domain_transfer_embedding_threshold)
+        )
+        eff_hdecay = (
+            float(hierarchy_decay)
+            if hierarchy_decay is not None
+            else float(self.config.domain_transfer_hierarchy_decay)
+        )
+
+        merged_stakes: Dict[str, str] = dict(self.config.domain_stakes or {})
+        if domain_stakes:
+            for k, v in domain_stakes.items():
+                merged_stakes[str(k)] = str(v)
+
+        try:
+            concepts = await self.list_concepts(
+                space=eff_space,
+                include_dormant=False,
+                include_embedding=include_embeddings,
+            )
+        except Exception:
+            concepts = []
+        try:
+            hier_edges = await self.get_concept_hierarchy_edges(space=eff_space)
+        except Exception:
+            hier_edges = []
+        try:
+            assoc_edges = await self.get_concept_association_edges(space=eff_space)
+        except Exception:
+            assoc_edges = []
+        try:
+            onto_spec = await self.get_ontology_spec(space=eff_space)
+        except Exception:
+            onto_spec = None
+
+        return build_domain_transfer_graph_from_records(
+            concepts,
+            hier_edges,
+            assoc_edges,
+            ontology_spec=onto_spec,
+            domain_stakes=merged_stakes or None,
+            embedding_threshold=eff_tau,
+            hierarchy_decay=eff_hdecay,
+            base_graph=base_graph,
+        )
+
+    async def infer_domain_trust(
+        self,
+        target_id_or_name: Union[str, int],
+        domain: str,
+        *,
+        kind: str = "entity",
+        transfer_graph: Optional[DomainTransferGraph] = None,
+        endorsement_predicates: Sequence[str] = DEFAULT_ENDORSEMENT_PREDICATES,
+        max_hops: Optional[int] = None,
+        hop_decay: Optional[float] = None,
+        domain_stakes: Optional[Mapping[str, str]] = None,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> DomainTrustReading:
+        """Infer orthogonal integrity and domain-scoped competence trust for a stored target."""
+        ts_now = now if now is not None else datetime.now(timezone.utc)
+        norm_kind, target_table, target_id, _target_name, _target_obj, eff_space = (
+            await self._resolve_value_target(target_id_or_name, kind=kind, space=space)
+        )
+        if norm_kind == "relation":
+            raise ValueError("infer_domain_trust expects a vertex target ('entity', 'document', or 'concept').")
+        dtg = (
+            transfer_graph
+            if transfer_graph is not None
+            else await self.build_domain_transfer_graph(
+                space=eff_space,
+                domain_stakes=domain_stakes,
+            )
+        )
+        if transfer_graph is not None and domain_stakes:
+            dtg = DomainTransferGraph.from_dict(dtg.to_dict())
+            for dom_k, st_v in domain_stakes.items():
+                dtg.set_stakes(dom_k, st_v)
+
+        eff_hops = (
+            int(max_hops)
+            if max_hops is not None
+            else int(self.config.domain_transfer_max_hops)
+        )
+        eff_decay = (
+            float(hop_decay)
+            if hop_decay is not None
+            else float(self.config.domain_transfer_hop_decay)
+        )
+        edge_tables = ("relations",) if target_table == "entities" else None
+        return await self.client.infer_domain_trust(
+            target_table,
+            self.realm,
+            target_id,
+            domain,
+            transfer_graph=dtg,
+            edge_tables=edge_tables,
+            endorsement_predicates=endorsement_predicates,
+            max_hops=eff_hops,
+            hop_decay=eff_decay,
+            space=eff_space,
+            now=ts_now,
+        )
 
     async def _find_shared_hub_neighbor_ids(
         self,
@@ -6097,6 +6259,11 @@ class RAGGraphStore:
         w_concept_graph: float = DEFAULT_W_CONCEPT_GRAPH,
         w_knn: float = DEFAULT_W_KNN,
         prior_precision: float = DEFAULT_PRIOR_PRECISION,
+        domain_transfer_graph: Optional[DomainTransferGraph] = None,
+        use_domain_transfer: Optional[bool] = None,
+        endorsement_predicates: Sequence[str] = DEFAULT_ENDORSEMENT_PREDICATES,
+        domain_max_hops: Optional[int] = None,
+        domain_hop_decay: Optional[float] = None,
     ) -> ValuePrediction:
         """Compute deterministic zero-LLM 3-factor predicted value ``V_hat`` and attribution."""
         ts_now = now if now is not None else datetime.now(timezone.utc)
@@ -6106,6 +6273,32 @@ class RAGGraphStore:
         norm_kind, target_table, target_id, target_name, target_obj, eff_space = (
             await self._resolve_value_target(target_id_or_name, kind=kind, space=space)
         )
+
+        # Resolve opt-in DomainTransferGraph (strictly inactive unless requested or configured).
+        active_dtg: Optional[DomainTransferGraph] = None
+        if eff_ctx is not None:
+            if domain_transfer_graph is not None:
+                active_dtg = domain_transfer_graph
+            else:
+                dt_enabled = (
+                    bool(use_domain_transfer)
+                    if use_domain_transfer is not None
+                    else bool(self.config.enable_domain_transfer)
+                )
+                if dt_enabled:
+                    active_dtg = await self.build_domain_transfer_graph(space=eff_space)
+
+        eff_dt_hops = (
+            int(domain_max_hops)
+            if domain_max_hops is not None
+            else int(self.config.domain_transfer_max_hops)
+        )
+        eff_dt_decay = (
+            float(domain_hop_decay)
+            if domain_hop_decay is not None
+            else float(self.config.domain_transfer_hop_decay)
+        )
+        source_readings: List[Tuple[str, DomainTrustReading]] = []
 
         realized = await self.client.get_realized_value(
             self.realm,
@@ -6137,7 +6330,12 @@ class RAGGraphStore:
             mentioning_docs = [v for v, _ in doc_nbrs if v.table_name == "documents"]
             source_items.extend(
                 await self._collect_source_factor_for_docs(
-                    mentioning_docs, context=eff_ctx, eff_space=eff_space, ts_now=ts_now
+                    mentioning_docs,
+                    context=eff_ctx,
+                    eff_space=eff_space,
+                    ts_now=ts_now,
+                    domain_transfer_graph=active_dtg,
+                    source_readings_out=source_readings if active_dtg is not None else None,
                 )
             )
 
@@ -6159,9 +6357,21 @@ class RAGGraphStore:
                     continue
                 lbl = str((nv.payload or {}).get("name") or nv.id)
                 if nv.table_name == "concepts":
-                    score, informed = evaluate_contributor_credit(
-                        nv.signals, context=eff_ctx, now=ts_now, include_trust=False
-                    )
+                    if active_dtg is not None and eff_ctx is not None:
+                        c_read = evaluate_domain_trust(
+                            nv.signals,
+                            eff_ctx,
+                            active_dtg,
+                            now=ts_now,
+                            target_table="concepts",
+                            target_id=str(nv.id),
+                        )
+                        score = c_read.competence_trust
+                        informed = c_read.has_direct_evidence or c_read.has_transferred_evidence
+                    else:
+                        score, informed = evaluate_contributor_credit(
+                            nv.signals, context=eff_ctx, now=ts_now, include_trust=False
+                        )
                     concept_graph_items.append(
                         (
                             AttributionContributor(
@@ -6176,9 +6386,31 @@ class RAGGraphStore:
                         )
                     )
                 elif nv.table_name == "entities" and str(nv.id) in rec_ent_ids:
-                    score, informed = evaluate_contributor_credit(
-                        nv.signals, context=eff_ctx, now=ts_now, include_trust=True
-                    )
+                    if active_dtg is not None and eff_ctx is not None:
+                        s_read = await self.client.infer_domain_trust(
+                            "entities",
+                            self.realm,
+                            nv.id,
+                            eff_ctx,
+                            transfer_graph=active_dtg,
+                            edge_tables=("relations",),
+                            endorsement_predicates=endorsement_predicates,
+                            max_hops=eff_dt_hops,
+                            hop_decay=eff_dt_decay,
+                            space=eff_space,
+                            now=ts_now,
+                        )
+                        score = s_read.effective_trust
+                        informed = (
+                            s_read.has_direct_evidence
+                            or s_read.has_transferred_evidence
+                            or s_read.has_multihop_evidence
+                        )
+                        source_readings.append((lbl, s_read))
+                    else:
+                        score, informed = evaluate_contributor_credit(
+                            nv.signals, context=eff_ctx, now=ts_now, include_trust=True
+                        )
                     source_items.append(
                         (
                             AttributionContributor(
@@ -6193,9 +6425,21 @@ class RAGGraphStore:
                         )
                     )
                 elif nv.table_name == "entities":
-                    score, informed = evaluate_contributor_credit(
-                        nv.signals, context=eff_ctx, now=ts_now, include_trust=False
-                    )
+                    if active_dtg is not None and eff_ctx is not None:
+                        n_read = evaluate_domain_trust(
+                            nv.signals,
+                            eff_ctx,
+                            active_dtg,
+                            now=ts_now,
+                            target_table="entities",
+                            target_id=str(nv.id),
+                        )
+                        score = n_read.competence_trust
+                        informed = n_read.has_direct_evidence or n_read.has_transferred_evidence
+                    else:
+                        score, informed = evaluate_contributor_credit(
+                            nv.signals, context=eff_ctx, now=ts_now, include_trust=False
+                        )
                     concept_graph_items.append(
                         (
                             AttributionContributor(
@@ -6222,9 +6466,21 @@ class RAGGraphStore:
                 if w <= 0.0:
                     continue
                 lbl = str((nv.payload or {}).get("name") or nv.id)
-                score, informed = evaluate_contributor_credit(
-                    nv.signals, context=eff_ctx, now=ts_now, include_trust=False
-                )
+                if active_dtg is not None and eff_ctx is not None:
+                    c_read = evaluate_domain_trust(
+                        nv.signals,
+                        eff_ctx,
+                        active_dtg,
+                        now=ts_now,
+                        target_table=nv.table_name or "concepts",
+                        target_id=str(nv.id),
+                    )
+                    score = c_read.competence_trust
+                    informed = c_read.has_direct_evidence or c_read.has_transferred_evidence
+                else:
+                    score, informed = evaluate_contributor_credit(
+                        nv.signals, context=eff_ctx, now=ts_now, include_trust=False
+                    )
                 concept_graph_items.append(
                     (
                         AttributionContributor(
@@ -6243,7 +6499,12 @@ class RAGGraphStore:
             assert isinstance(target_obj, Vertex)
             source_items.extend(
                 await self._collect_source_factor_for_docs(
-                    [target_obj], context=eff_ctx, eff_space=eff_space, ts_now=ts_now
+                    [target_obj],
+                    context=eff_ctx,
+                    eff_space=eff_space,
+                    ts_now=ts_now,
+                    domain_transfer_graph=active_dtg,
+                    source_readings_out=source_readings if active_dtg is not None else None,
                 )
             )
             ent_pol = RipplePolicy(
@@ -6262,9 +6523,21 @@ class RAGGraphStore:
                     continue
                 w = abs(float(att))
                 lbl = str((nv.payload or {}).get("name") or nv.id)
-                score, informed = evaluate_contributor_credit(
-                    nv.signals, context=eff_ctx, now=ts_now, include_trust=False
-                )
+                if active_dtg is not None and eff_ctx is not None:
+                    n_read = evaluate_domain_trust(
+                        nv.signals,
+                        eff_ctx,
+                        active_dtg,
+                        now=ts_now,
+                        target_table="entities",
+                        target_id=str(nv.id),
+                    )
+                    score = n_read.competence_trust
+                    informed = n_read.has_direct_evidence or n_read.has_transferred_evidence
+                else:
+                    score, informed = evaluate_contributor_credit(
+                        nv.signals, context=eff_ctx, now=ts_now, include_trust=False
+                    )
                 concept_graph_items.append(
                     (
                         AttributionContributor(
@@ -6293,7 +6566,12 @@ class RAGGraphStore:
                 )
                 source_items.extend(
                     await self._collect_source_factor_for_docs(
-                        src_docs, context=eff_ctx, eff_space=eff_space, ts_now=ts_now
+                        src_docs,
+                        context=eff_ctx,
+                        eff_space=eff_space,
+                        ts_now=ts_now,
+                        domain_transfer_graph=active_dtg,
+                        source_readings_out=source_readings if active_dtg is not None else None,
                     )
                 )
             endpoints = await self.client.get_vertices_by_ids(
@@ -6306,10 +6584,32 @@ class RAGGraphStore:
             is_rec_rel = str(target_obj.relation_type or "").strip().lower() in RECOMMENDER_PREDICATES
             for ep in endpoints:
                 lbl = str((ep.payload or {}).get("name") or ep.id)
-                score, informed = evaluate_contributor_credit(
-                    ep.signals, context=eff_ctx, now=ts_now, include_trust=is_rec_rel
-                )
                 if is_rec_rel and str(ep.id) == str(target_obj.from_id):
+                    if active_dtg is not None and eff_ctx is not None:
+                        s_read = await self.client.infer_domain_trust(
+                            "entities",
+                            self.realm,
+                            ep.id,
+                            eff_ctx,
+                            transfer_graph=active_dtg,
+                            edge_tables=("relations",),
+                            endorsement_predicates=endorsement_predicates,
+                            max_hops=eff_dt_hops,
+                            hop_decay=eff_dt_decay,
+                            space=eff_space,
+                            now=ts_now,
+                        )
+                        score = s_read.effective_trust
+                        informed = (
+                            s_read.has_direct_evidence
+                            or s_read.has_transferred_evidence
+                            or s_read.has_multihop_evidence
+                        )
+                        source_readings.append((lbl, s_read))
+                    else:
+                        score, informed = evaluate_contributor_credit(
+                            ep.signals, context=eff_ctx, now=ts_now, include_trust=True
+                        )
                     source_items.append(
                         (
                             AttributionContributor(
@@ -6320,6 +6620,21 @@ class RAGGraphStore:
                         )
                     )
                 else:
+                    if active_dtg is not None and eff_ctx is not None:
+                        n_read = evaluate_domain_trust(
+                            ep.signals,
+                            eff_ctx,
+                            active_dtg,
+                            now=ts_now,
+                            target_table="entities",
+                            target_id=str(ep.id),
+                        )
+                        score = n_read.competence_trust
+                        informed = n_read.has_direct_evidence or n_read.has_transferred_evidence
+                    else:
+                        score, informed = evaluate_contributor_credit(
+                            ep.signals, context=eff_ctx, now=ts_now, include_trust=False
+                        )
                     concept_graph_items.append(
                         (
                             AttributionContributor(
@@ -6383,6 +6698,45 @@ class RAGGraphStore:
                     )
                 )
 
+        domain_trust_summary: Optional[Dict[str, Any]] = None
+        high_stakes_unverified = False
+        min_unc: Optional[float] = None
+        if active_dtg is not None and eff_ctx is not None:
+            dom_stakes = active_dtg.get_stakes(eff_ctx)
+            any_direct_src = any(r.has_direct_evidence for _, r in source_readings)
+            high_stakes_unverified = (
+                dom_stakes == "high"
+                and not any_direct_src
+                and realized.observation_count == 0
+            )
+            transferred_from = sorted(
+                {
+                    d
+                    for _, r in source_readings
+                    for d in collect_transferred_source_domains(r)
+                }
+            )
+            if source_readings:
+                if not any(
+                    r.has_direct_evidence or r.has_transferred_evidence or r.has_multihop_evidence
+                    for _, r in source_readings
+                ) and not knn_items:
+                    min_unc = 1.0
+                elif high_stakes_unverified:
+                    min_unc = min(r.uncertainty for _, r in source_readings)
+            elif high_stakes_unverified:
+                min_unc = 1.0
+
+            domain_trust_summary = {
+                "domain": active_dtg.resolve_domain(eff_ctx),
+                "stakes": dom_stakes,
+                "high_stakes_unverified": high_stakes_unverified,
+                "transferred_from_domains": transferred_from,
+                "sources": [
+                    {"label": lbl, **r.to_dict()} for lbl, r in source_readings
+                ],
+            }
+
         return combine_three_factor_prediction(
             target_kind=norm_kind,
             target_table=target_table,
@@ -6398,6 +6752,9 @@ class RAGGraphStore:
             w_knn=w_knn,
             prior_precision=prior_precision,
             now=ts_now,
+            domain_trust=domain_trust_summary,
+            high_stakes_unverified=high_stakes_unverified,
+            min_uncertainty=min_unc,
         )
 
     async def predict_values_for_ids(
@@ -6442,6 +6799,10 @@ class RAGGraphStore:
         space: Optional[str] = None,
         observed_at: Optional[datetime] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        domain_transfer_graph: Optional[DomainTransferGraph] = None,
+        use_domain_transfer: Optional[bool] = None,
+        damp_empirical_affinity: bool = True,
+        empirical_damping: float = 0.5,
     ) -> OutcomeReceipt:
         """Capture current ``V_hat`` + attribution, append immutable outcome, and backpropagate credit."""
         ts_obs = observed_at if observed_at is not None else datetime.now(timezone.utc)
@@ -6453,18 +6814,41 @@ class RAGGraphStore:
             if learning_rate is not None
             else float(self.config.value_learning_rate)
         )
-        eff_spill = (
-            float(baseline_spillover)
-            if baseline_spillover is not None
-            else float(self.config.value_baseline_spillover)
-        )
+        eff_space = space if (space is not None and space != RESERVED_SPACE_ALL) else self.space
+
+        active_dtg: Optional[DomainTransferGraph] = None
+        if eff_ctx is not None:
+            if domain_transfer_graph is not None:
+                active_dtg = domain_transfer_graph
+            else:
+                dt_enabled = (
+                    bool(use_domain_transfer)
+                    if use_domain_transfer is not None
+                    else bool(self.config.enable_domain_transfer)
+                )
+                if dt_enabled:
+                    active_dtg = await self.build_domain_transfer_graph(space=eff_space)
+
+        # Under domain transfer, default baseline_spillover to 0.0 so missed
+        # transferred recommendations update ONLY value_credit:<target_domain>
+        # and never pollute source domains, global value_credit, or trust.
+        if baseline_spillover is not None:
+            eff_spill = float(baseline_spillover)
+        elif active_dtg is not None and eff_ctx is not None:
+            eff_spill = 0.0
+        else:
+            eff_spill = float(self.config.value_baseline_spillover)
         hl_sec = self._value_half_life_seconds()
 
         # Step 1: Capture exact V_hat and attribution at the moment the outcome arrives.
         pred = await self.predict_value(
-            target_id_or_name, kind=kind, context=eff_ctx, space=space, now=ts_obs
+            target_id_or_name,
+            kind=kind,
+            context=eff_ctx,
+            space=space,
+            now=ts_obs,
+            domain_transfer_graph=active_dtg,
         )
-        eff_space = space if (space is not None and space != RESERVED_SPACE_ALL) else self.space
 
         # Step 2: Assemble exclusion list (protect kNN items and shared cross-domain hubs).
         eff_exclude: List[Union[str, int, Tuple[str, Union[str, int]]]] = list(exclude_ids or [])
@@ -6486,6 +6870,12 @@ class RAGGraphStore:
                 for hid in sorted(hub_ids):
                     eff_exclude.append(("entities", hid))
 
+        transferred_from: Optional[List[str]] = None
+        if active_dtg is not None and pred.domain_trust:
+            raw_tf = pred.domain_trust.get("transferred_from_domains")
+            if isinstance(raw_tf, list) and raw_tf:
+                transferred_from = [str(d) for d in raw_tf if d]
+
         # Step 3: Append immutable ledger row and backpropagate delta along exact attribution.
         return await self.client.record_outcome_event(
             self.realm,
@@ -6506,6 +6896,11 @@ class RAGGraphStore:
             space=eff_space,
             observed_at=ts_obs,
             metadata=metadata,
+            domain_transfer_graph=(
+                active_dtg if (active_dtg is not None and damp_empirical_affinity) else None
+            ),
+            transferred_from_domains=transferred_from,
+            empirical_damping=empirical_damping,
         )
 
     async def get_outcome_history(

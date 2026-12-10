@@ -166,10 +166,12 @@ class ValuePrediction:
     attribution: List[AttributionContributor] = field(default_factory=list)
     factor_scores: Dict[str, Optional[float]] = field(default_factory=dict)
     as_of: Optional[datetime] = None
+    domain_trust: Optional[Dict[str, Any]] = None
+    high_stakes_unverified: bool = False
 
     def to_summary_dict(self) -> Dict[str, Any]:
         """Return a compact JSON-serializable summary suitable for retrieval annotations."""
-        return {
+        out: Dict[str, Any] = {
             "predicted_value": round(self.predicted_value, 4),
             "realized_value": (
                 round(self.realized_value, 4) if self.realized_value is not None else None
@@ -179,10 +181,13 @@ class ValuePrediction:
             "observation_count": self.observation_count,
             "context": self.context,
         }
+        if self.high_stakes_unverified or self.domain_trust is not None:
+            out["high_stakes_unverified"] = bool(self.high_stakes_unverified)
+        return out
 
     def to_dict(self) -> Dict[str, Any]:
         """Return the complete JSON-serializable prediction payload with attribution."""
-        return {
+        out: Dict[str, Any] = {
             "target_kind": self.target_kind,
             "target_table": self.target_table,
             "target_id": self.target_id,
@@ -199,6 +204,10 @@ class ValuePrediction:
             "tag": format_value_tag(self).strip(),
             "as_of": self.as_of.isoformat() if self.as_of else None,
         }
+        if self.domain_trust is not None or self.high_stakes_unverified:
+            out["high_stakes_unverified"] = bool(self.high_stakes_unverified)
+            out["domain_trust"] = dict(self.domain_trust) if self.domain_trust is not None else None
+        return out
 
 
 def evaluate_contributor_credit(
@@ -444,6 +453,9 @@ def combine_three_factor_prediction(
     w_knn: float = DEFAULT_W_KNN,
     prior_precision: float = DEFAULT_PRIOR_PRECISION,
     now: Optional[datetime] = None,
+    domain_trust: Optional[Dict[str, Any]] = None,
+    high_stakes_unverified: bool = False,
+    min_uncertainty: Optional[float] = None,
 ) -> ValuePrediction:
     """Combine the 3 factors into a normalized ``ValuePrediction`` with uncertainty & blending.
 
@@ -565,6 +577,9 @@ def combine_three_factor_prediction(
         effective_val = v_hat
         uncertainty = unc_pred
 
+    if min_uncertainty is not None and obs_count == 0:
+        uncertainty = max(uncertainty, max(0.0, min(1.0, float(min_uncertainty))))
+
     return ValuePrediction(
         target_kind=target_kind,
         target_table=target_table,
@@ -580,6 +595,8 @@ def combine_three_factor_prediction(
         attribution=final_attr,
         factor_scores=factor_scores,
         as_of=ts_now,
+        domain_trust=domain_trust,
+        high_stakes_unverified=bool(high_stakes_unverified),
     )
 
 
