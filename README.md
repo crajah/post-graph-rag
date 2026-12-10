@@ -5,6 +5,8 @@
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![PostgreSQL 16+](https://img.shields.io/badge/PostgreSQL-16%20%7C%2018-blue.svg)](https://www.postgresql.org/)
+[![arXiv Paper 1 (v4)](https://img.shields.io/badge/arXiv-2608.24921-b31b1b.svg)](https://arxiv.org/abs/2608.24921)
+[![arXiv Paper 2](https://img.shields.io/badge/arXiv-2612.14093-b31b1b.svg)](https://arxiv.org/abs/2612.14093)
 
 **Living, bi-temporal agent memory and Graph RAG on the PostgreSQL you already run.**
 
@@ -44,7 +46,7 @@ No separate vector store. No graph engine to operate. One database, one backup, 
 
 ## 📈 Benchmarks
 
-Paper: [arXiv:2608.24921](https://arxiv.org/abs/2608.24921) · Full methodology, ablations & harnesses: [evaluation/README.md](evaluation/README.md) · [Interactive write-up](https://crajah.github.io/post-graph-rag/).
+Papers: [arXiv:2608.24921](https://arxiv.org/abs/2608.24921) (Bi-Temporal Graph RAG, v4) · [arXiv:2612.14093](https://arxiv.org/abs/2612.14093) (Living, Governed Agent Memory: Decaying Signals, Hub-Safe Retraction, Concept Overlays & Self-Auditing Ontologies) · Full methodology, ablations & harnesses: [evaluation/README.md](evaluation/README.md) · [Interactive write-up](https://crajah.github.io/post-graph-rag/).
 
 ### 1. LongMemEval: full 500-question long-horizon chat memory
 
@@ -564,6 +566,11 @@ POSTGRES_TEST_URI="postgresql://localhost:5432/postgres" pytest post-graph-rag-m
 ```
 
 Every test uses an in-process fake LLM against real PostgreSQL with `pgvector` (**750+ tests passing** across core and MCP, free, offline, and deterministic). See [CONTRIBUTING.md](CONTRIBUTING.md) and [`good first issue`](https://github.com/crajah/post-graph-rag/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
+
+## 📚 Research Papers & Citation
+
+- **Paper 1 (v4):** Chandan Rajah, *"post-graph-rag: A PostgreSQL-Native Bi-Temporal Graph RAG Engine with Temporal Grounding at Synthesis"*, [arXiv:2608.24921](https://arxiv.org/abs/2608.24921) (core design, extraction-time validation, bi-temporal supersession, LightRAG comparison, LongMemEval 94.0%, ECT-QA 80.7%, and full 1,986-QA LoCoMo 91.4%).
+- **Paper 2:** Chandan Rajah, *"Living, Governed Agent Memory in PostgreSQL (post-graph-rag): Continuous-Time Decaying Signals, Concept Overlays, and Self-Auditing Ontologies"*, [arXiv:2612.14093](https://arxiv.org/abs/2612.14093) (seven paired PostgreSQL 18 suites covering 78/78 LongMemEval knowledge-update signals, 5x Boeing 10-K hub-safe retraction and zero-DELETE tombstoning, Semantic Concept DAGs, self-auditing ontologies, and 6-partition concurrency).
 
 ## 📄 License
 

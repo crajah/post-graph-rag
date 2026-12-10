@@ -8,7 +8,7 @@ description: "Bi-temporal Graph RAG (v1.29.0) on PostgreSQL + pgvector: determin
 
 ### Bi-temporal Graph RAG, Continuous-Time Signals, Semantic Concepts & Ontology, Predicted vs. Actual Value, Probabilistic Graph Model (PGM), and a 28-tool MCP server on PostgreSQL + `pgvector`
 
-**[GitHub](https://github.com/crajah/post-graph-rag)** · **[PyPI (`v1.29.0`)](https://pypi.org/project/post-graph-rag/)** · **[MCP (`v0.3.0`, 28 tools)](mcp.html)** · **[Value Learning](value-learning.html)** · **[PGM](pgm.html)** · **[arXiv v4](https://arxiv.org/abs/2608.24921)** · `pip install post-graph-rag` · Apache 2.0
+**[GitHub](https://github.com/crajah/post-graph-rag)** · **[PyPI (`v1.29.0`)](https://pypi.org/project/post-graph-rag/)** · **[MCP (`v0.3.0`, 28 tools)](mcp.html)** · **[Value Learning](value-learning.html)** · **[PGM](pgm.html)** · **[Paper 1 (arXiv:2608.24921)](https://arxiv.org/abs/2608.24921)** · **[Paper 2 (arXiv:2612.14093)](https://arxiv.org/abs/2612.14093)** · `pip install post-graph-rag` · Apache 2.0
 
 ---
 
@@ -40,7 +40,7 @@ No local Postgres? Use free-tier Neon or Supabase in 60 seconds via the [cloud q
 - **Living Memory & Governance (`v1.23` to `v1.27`):** Continuous-Time Decaying Signals (`trust`, `salience`, `relevance`, bi-temporal ripple & `min_signal` hard filtering), Semantic Concept Overlays & Self-Auditing Ontologies, batched `source_doc_keys` provenance, and zero-`DELETE` `tombstone_document()`. [Jump to `v1.23` to `v1.29` details](#semantic-concepts-ontology-governance-signals-and-provenance-123-to-127).
 - **28-Tool Zero-Key MCP Server (`post-graph-rag-mcp` `v0.3.0`):** Full MCP parity covering memory, bi-temporal queries, Signals, Concepts, Ontology, Provenance, Tombstoning, Value Learning (`predict_value`, `record_outcome`, `value_calibration_stats`), and PGM (`solve_beliefs`, `most_uncertain_facts`, `source_reliability`). See **[MCP Guide](mcp.html)**.
 
-**[GitHub](https://github.com/crajah/post-graph-rag)** · **[Claude / Gemini / Cursor MCP Guide](mcp.html)** · **[Value Learning](value-learning.html)** · **[Probabilistic Graph Model](pgm.html)** · **[Runnable examples](https://github.com/crajah/post-graph-rag/tree/main/examples)** · **[The paper (arXiv v4)](https://arxiv.org/abs/2608.24921)** · **[post-graph, the layer underneath](https://crajah.github.io/post-graph/)** · Apache 2.0
+**[GitHub](https://github.com/crajah/post-graph-rag)** · **[Claude / Gemini / Cursor MCP Guide](mcp.html)** · **[Value Learning](value-learning.html)** · **[Probabilistic Graph Model](pgm.html)** · **[Runnable examples](https://github.com/crajah/post-graph-rag/tree/main/examples)** · **[Paper 1 (arXiv v4)](https://arxiv.org/abs/2608.24921)** · **[Paper 2 (arXiv:2612.14093)](https://arxiv.org/abs/2612.14093)** · **[post-graph, the layer underneath](https://crajah.github.io/post-graph/)** · Apache 2.0
 
 ---
 
@@ -944,7 +944,7 @@ python evaluation/temporal_eval.py --corpus evaluation/sec_boeing \
 
 That reports supersessions, validity intervals, dormant entities and as-of retrieval on a corpus whose facts genuinely change. Alongside it: corpus fetching, indexing with configurable models and vocabularies, a graph analysis report covering cross-document resolution and predicate distribution, a realm-diffing tool, the blind A/B judge used to set the retrieval quota, and the LightRAG comparison script. Every table here is reproducible rather than asserted.
 
-The architecture and evaluation methodology are written up at [arXiv:2608.24921](https://arxiv.org/abs/2608.24921) (v4 covers the core design, extraction-time gates, bi-temporal supersession, the LightRAG comparison, LongMemEval, ECT-QA, and the full 1,986-QA LoCoMo agentic evaluation).
+The architecture and evaluation methodology are written up across two companion papers: [arXiv:2608.24921](https://arxiv.org/abs/2608.24921) (v4 covers the core bi-temporal design, extraction-time gates, deterministic supersession, the LightRAG comparison, LongMemEval, ECT-QA, and the full 1,986-QA LoCoMo agentic evaluation) and [arXiv:2612.14093](https://arxiv.org/abs/2612.14093) (*Living, Governed Agent Memory in PostgreSQL*: seven paired PostgreSQL 18 ablations covering continuous-time decaying signals, Boeing 10-K hub-safe retraction and zero-`DELETE` tombstoning, Semantic Concept DAGs, self-auditing ontologies, and multi-tenant partition concurrency).
 
 **[GitHub](https://github.com/crajah/post-graph-rag)** · **[PyPI (`post-graph-rag` `v1.29.0`)](https://pypi.org/project/post-graph-rag/)** · **[PyPI (`post-graph-rag-mcp` `v0.3.0`)](https://pypi.org/project/post-graph-rag-mcp/)** · **[MCP Guide](mcp.html)** · **[Value Learning](value-learning.html)** · **[PGM](pgm.html)** · **[post-graph (`v1.22.0`)](https://crajah.github.io/post-graph/)**
 
