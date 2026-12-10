@@ -168,7 +168,7 @@ Each realm records its `(embedding_model, embedding_dim)` fingerprint in Postgre
 
 ## Complete MCP Surface
 
-### 29 Tools
+### 31 Tools
 
 **Core Bi-Temporal Memory (8):**
 
@@ -217,6 +217,13 @@ Each realm records its `(embedding_model, embedding_dim)` fingerprint in Postgre
 | Tool | Purpose |
 | :--- | :--- |
 | `infer_domain_trust` | Evaluate orthogonal baseline integrity (`signals["trust"]`) vs. domain-scoped competence (`signals["value_credit:<domain>"]`) for an `entity`, `concept`, or `document` against the stored Concept DAG, `disjoint_with` barriers, stakes guards, and bounded 2-hop endorsement walks. |
+
+**Opt-In Bayesian Decision & Active Verification (2):**
+
+| Tool | Purpose |
+| :--- | :--- |
+| `evaluate_decision` | Compose PGM beliefs, Value Learning utility, and Domain Trust guards into a Bayes-optimal `ACT` / `VERIFY` / `ABSTAIN` verdict (`expected_utility_act`, `evpi`, `net_voi`, `dominant_risk_factor`, `rationale`). |
+| `plan_verifications` | Rank explicit candidates or the most uncertain persisted PGM facts by descending net Value of Information (`net_voi`) up to a verification `budget`. |
 
 ### 6 Resources
 

@@ -1,20 +1,20 @@
 ---
 layout: default
-title: "post-graph-rag (v1.30.0): A Knowledge Graph That Can Change Its Mind"
-description: "Bi-temporal Graph RAG (v1.30.0) on PostgreSQL + pgvector: deterministic supersession, zero-leakage entity belief-time gating, Continuous-Time Signals, Semantic Concepts & Ontology, Predicted vs. Actual Value Learning, Probabilistic Graph Model (PGM), Domain-Scoped Transferable Trust, and a 29-tool zero-key MCP server. 94.0% LongMemEval, 91.4% LoCoMo (1,986 QAs), 80.7% ECT-QA."
+title: "post-graph-rag (v1.31.0): A Knowledge Graph That Can Change Its Mind"
+description: "Bi-temporal Graph RAG (v1.31.0) on PostgreSQL + pgvector: deterministic supersession, zero-leakage entity belief-time gating, Continuous-Time Signals, Semantic Concepts & Ontology, Predicted vs. Actual Value Learning, Probabilistic Graph Model (PGM), Domain-Scoped Transferable Trust, Bayesian Decision & EVPI/VoI Layer, and a 31-tool zero-key MCP server. 94.0% LongMemEval, 91.4% LoCoMo (1,986 QAs), 80.7% ECT-QA."
 ---
 
-# post-graph-rag (`v1.30.0`): A Knowledge Graph That Can Change Its Mind
+# post-graph-rag (`v1.31.0`): A Knowledge Graph That Can Change Its Mind
 
-### Bi-temporal Graph RAG, Continuous-Time Signals, Semantic Concepts & Ontology, Predicted vs. Actual Value, Probabilistic Graph Model (PGM), Domain-Scoped Transferable Trust, and a 29-tool MCP server on PostgreSQL + `pgvector`
+### Bi-temporal Graph RAG, Continuous-Time Signals, Semantic Concepts & Ontology, Predicted vs. Actual Value, Probabilistic Graph Model (PGM), Domain-Scoped Transferable Trust, Bayesian Decision / EVPI Layer, and a 31-tool MCP server on PostgreSQL + `pgvector`
 
-**[GitHub](https://github.com/crajah/post-graph-rag)** · **[PyPI (`v1.30.0`)](https://pypi.org/project/post-graph-rag/)** · **[MCP (`v0.4.0`, 29 tools)](mcp.html)** · **[Domain Trust](domain-trust.html)** · **[Value Learning](value-learning.html)** · **[PGM](pgm.html)** · **[Paper 1 (arXiv:2608.24921)](https://arxiv.org/abs/2608.24921)** · **[Paper 2 (arXiv:2612.14093)](https://arxiv.org/abs/2612.14093)** · `pip install post-graph-rag` · Apache 2.0
+**[GitHub](https://github.com/crajah/post-graph-rag)** · **[PyPI (`v1.31.0`)](https://pypi.org/project/post-graph-rag/)** · **[MCP (`v0.5.0`, 31 tools)](mcp.html)** · **[Decision & EVPI](decision.html)** · **[Domain Trust](domain-trust.html)** · **[Value Learning](value-learning.html)** · **[PGM](pgm.html)** · **[Paper 1 (arXiv:2608.24921)](https://arxiv.org/abs/2608.24921)** · **[Paper 2 (arXiv:2612.14093)](https://arxiv.org/abs/2612.14093)** · `pip install post-graph-rag` · Apache 2.0
 
 ---
 
 ### Start here
 
-**In Claude Code, Gemini CLI, Cursor, or VS Code (MCP: 20 seconds, zero API keys, 29 tools):**
+**In Claude Code, Gemini CLI, Cursor, or VS Code (MCP: 20 seconds, zero API keys, 31 tools):**
 
 ```bash
 # Claude Code (bundles embedded PostgreSQL 16 + pgvector + local ONNX embeddings)
@@ -24,7 +24,7 @@ claude mcp add post-graph-rag -- uvx --python 3.12 --from "post-graph-rag-mcp[em
 gemini mcp add post-graph-rag uvx -- --python 3.12 --from "post-graph-rag-mcp[embedded,local-embed]" post-graph-rag-mcp
 ```
 
-**As a Python library (`post-graph-rag` `v1.30.0`, built on `post-graph>=1.23.0`):**
+**As a Python library (`post-graph-rag` `v1.31.0`, built on `post-graph>=1.24.0`):**
 
 ```bash
 pip install post-graph-rag
@@ -33,15 +33,16 @@ createdb mydb && psql -d mydb -c "CREATE EXTENSION vector;"
 
 No local Postgres? Use free-tier Neon or Supabase in 60 seconds via the [cloud quickstart](https://github.com/crajah/post-graph-rag/blob/main/examples/00_neon_supabase_quickstart.md). Then point it at any OpenAI-compatible endpoint and run [`examples/02_supersession.py`](https://github.com/crajah/post-graph-rag/tree/main/examples): three filings arrive in order, each naming a different CFO, and you get one current answer with the other two returned as prior holders rather than as competing present-tense facts. It costs a fraction of a cent and takes about a minute.
 
-**What's new in `v1.23` to `v1.30` (all strictly opt-in, zero schema or query overhead when disabled):**
+**What's new in `v1.23` to `v1.31` (all strictly opt-in, zero schema or query overhead when disabled):**
+- **Unified Bayesian Decision Layer & EVPI/VoI (`v1.31.0`):** Composes PGM posteriors, Value Learning utility (with opt-in empirical-Bayes `use_empirical_bayes_prior=True`), and Domain Trust guards into Bayes-optimal `ACT` / `VERIFY` / `ABSTAIN` verdicts (`rag.decide()`), budget-constrained active verification queues (`rag.plan_verifications()`), and decision-annotated retrieval (`QueryParam(use_decision_policy=True)`). See **[Bayesian Decision Layer Guide](decision.html)**.
 - **Domain-Scoped Transferable Trust & Entity Belief-Time Gating (`v1.30.0`):** Automatic Concept-DAG + `OntologySpec.disjoint_with` `DomainTransferGraph` (`build_domain_transfer_graph()`, `infer_domain_trust()`), orthogonal integrity vs. domain competence, 2-hop asymmetric-negative endorsement walks, domain-coupled PGM source reliability `R_{p,d}`, empirical damping on prediction misses, plus point-in-time `entities_data` belief-time gating (`0.0%` historical leakage). See **[Domain Trust & Belief-Time Guide](domain-trust.html)**.
 - **Probabilistic Graph Model (`v1.29.0`):** Pure-Python Discrete Factor Graph compiler and damped Loopy Belief Propagation (zero NumPy required; `11.67 ms` median on 150 vars / 180 factors), Dawid-Skene latent source reliability `E[R_d]`, calibrated uncertainty vs. active contradiction (`conflict_score`), bi-temporal zero-leakage safety, and counterfactual `query_conditional()`. See **[PGM Guide](pgm.html)**.
 - **Predicted vs. Actual Value Learning (`v1.28.0`):** Zero-LLM 3-factor cold-start utility predictor (`predict_value()` in `5.43 ms` median), immutable PostgreSQL `outcome_events` ledger, context-aware ranking (`quick_solo_lunch` vs. `date_night`), and attribution-weighted credit backpropagation (`0.9966` held-out NDCG@5 vs. `0.1060` vector baseline). See **[Value Learning Guide](value-learning.html)**.
 - **Multi-Step Agentic Retrieval (`agentic_query()`):** Reaches **91.4% All-5 / 90.2% Cat 1-4** across all 10 LoCoMo conversations (`1,986` QAs, 3-judge panel, `1.94` avg steps).
 - **Living Memory & Governance (`v1.23` to `v1.27`):** Continuous-Time Decaying Signals (`trust`, `salience`, `relevance`, bi-temporal ripple & `min_signal` hard filtering), Semantic Concept Overlays & Self-Auditing Ontologies, batched `source_doc_keys` provenance, and zero-`DELETE` `tombstone_document()`. [Jump to `v1.23` to `v1.29` details](#semantic-concepts-ontology-governance-signals-and-provenance-123-to-127).
-- **29-Tool Zero-Key MCP Server (`post-graph-rag-mcp` `v0.4.0`):** Full MCP parity covering memory, bi-temporal queries, Signals, Concepts, Ontology, Provenance, Tombstoning, Value Learning (`predict_value`, `record_outcome`, `value_calibration_stats`), PGM (`solve_beliefs`, `most_uncertain_facts`, `source_reliability`), and Domain-Scoped Transferable Trust (`infer_domain_trust`). See **[MCP Guide](mcp.html)**.
+- **31-Tool Zero-Key MCP Server (`post-graph-rag-mcp` `v0.5.0`):** Full MCP parity covering memory, bi-temporal queries, Signals, Concepts, Ontology, Provenance, Tombstoning, Value Learning (`predict_value`, `record_outcome`, `value_calibration_stats`), PGM (`solve_beliefs`, `most_uncertain_facts`, `source_reliability`), Domain-Scoped Transferable Trust (`infer_domain_trust`), and Bayesian Decision / EVPI (`evaluate_decision`, `plan_verifications`). See **[MCP Guide](mcp.html)**.
 
-**[GitHub](https://github.com/crajah/post-graph-rag)** · **[Claude / Gemini / Cursor MCP Guide](mcp.html)** · **[Domain Trust](domain-trust.html)** · **[Value Learning](value-learning.html)** · **[Probabilistic Graph Model](pgm.html)** · **[Runnable examples](https://github.com/crajah/post-graph-rag/tree/main/examples)** · **[Paper 1 (arXiv v4)](https://arxiv.org/abs/2608.24921)** · **[Paper 2 (arXiv:2612.14093)](https://arxiv.org/abs/2612.14093)** · **[post-graph, the layer underneath](https://crajah.github.io/post-graph/)** · Apache 2.0
+**[GitHub](https://github.com/crajah/post-graph-rag)** · **[Claude / Gemini / Cursor MCP Guide](mcp.html)** · **[Decision & EVPI](decision.html)** · **[Domain Trust](domain-trust.html)** · **[Value Learning](value-learning.html)** · **[Probabilistic Graph Model](pgm.html)** · **[Runnable examples](https://github.com/crajah/post-graph-rag/tree/main/examples)** · **[Paper 1 (arXiv v4)](https://arxiv.org/abs/2608.24921)** · **[Paper 2 (arXiv:2612.14093)](https://arxiv.org/abs/2612.14093)** · **[post-graph, the layer underneath](https://crajah.github.io/post-graph/)** · Apache 2.0
 
 ---
 
@@ -65,7 +66,7 @@ What sits on top of that substrate is aimed at the two problems above — a temp
 
 To be precise about what is novel here, since the field moves quickly:
 
-| | GraphRAG | LightRAG 1.5.6 | Graphiti / Zep | Mem0 | post-graph-rag (`v1.30`) |
+| | GraphRAG | LightRAG 1.5.6 | Graphiti / Zep | Mem0 | post-graph-rag (`v1.31`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | Hierarchical community detection + summaries | ✅ | ❌ | ❌ | ❌ | ✅ |
 | Bi-temporal model (validity **and** belief time, `0.0%` entity leak) | ❌ | ❌ | ✅ | ❌ | ✅ |
@@ -77,6 +78,7 @@ To be precise about what is novel here, since the field moves quickly:
 | Predicted vs. Actual Value learning & credit backprop (`v1.28`) | ❌ | ❌ | ❌ | ❌ | ✅ |
 | Probabilistic Graph Model: Factor Graphs, Loopy BP, Dawid-Skene (`v1.29`) | ❌ | ❌ | ❌ | ❌ | ✅ |
 | Domain-Scoped Transferable Trust (`disjoint_with`, `R_{p,d}`, `v1.30`) | ❌ | ❌ | ❌ | ❌ | ✅ |
+| Bayesian Decision Layer & EVPI/VoI (`decide`, `plan_verifications`, `v1.31`) | ❌ | ❌ | ❌ | ❌ | ✅ |
 | Runs on PostgreSQL + `pgvector` only | ❌ | partial | ❌ | ❌ | ✅ |
 | Transaction spanning graph **and** app tables | ❌ | ❌ | ❌ | ❌ | ✅ |
 | Zero-key 29-tool MCP server (embedded Postgres + ONNX) | ❌ | ❌ | ❌ | ❌ | ✅ |

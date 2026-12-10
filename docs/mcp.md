@@ -1,14 +1,14 @@
 ---
 layout: default
-title: "Using post-graph-rag with Claude, Gemini CLI, Cursor & MCP (v0.4.0)"
-description: "Install and use post-graph-rag-mcp (v0.4.0, 29 tools) in Claude Code, Claude Desktop, Gemini CLI, Cursor, Windsurf, VS Code, and Codex CLI: bi-temporal Graph RAG, Signals, Concepts, Value Learning, PGM, and Domain-Scoped Transferable Trust on PostgreSQL + pgvector."
+title: "Using post-graph-rag with Claude, Gemini CLI, Cursor & MCP (v0.5.0)"
+description: "Install and use post-graph-rag-mcp (v0.5.0, 31 tools) in Claude Code, Claude Desktop, Gemini CLI, Cursor, Windsurf, VS Code, and Codex CLI: bi-temporal Graph RAG, Signals, Concepts, Value Learning, PGM, Domain-Scoped Transferable Trust, and Bayesian Decision / EVPI on PostgreSQL + pgvector."
 ---
 
-# Using `post-graph-rag` with Claude, Gemini CLI, Cursor & MCP (`v0.4.0`, 29 tools)
+# Using `post-graph-rag` with Claude, Gemini CLI, Cursor & MCP (`v0.5.0`, 31 tools)
 
-### Persistent, bi-temporal Graph RAG, Signals, Value Learning, PGM, and Domain-Scoped Transferable Trust memory for AI coding assistants on PostgreSQL + `pgvector`
+### Persistent, bi-temporal Graph RAG, Signals, Value Learning, PGM, Domain-Scoped Transferable Trust, and Bayesian Decision / EVPI memory for AI coding assistants on PostgreSQL + `pgvector`
 
-**[GitHub](https://github.com/crajah/post-graph-rag)** · **[MCP Package on PyPI (`v0.4.0`)](https://pypi.org/project/post-graph-rag-mcp/)** · **[Core Library (`v1.30.0`)](index.html)** · **[Domain Trust](domain-trust.html)** · **[Value Learning](value-learning.html)** · **[PGM](pgm.html)** · Apache 2.0
+**[GitHub](https://github.com/crajah/post-graph-rag)** · **[MCP Package on PyPI (`v0.5.0`)](https://pypi.org/project/post-graph-rag-mcp/)** · **[Core Library (`v1.31.0`)](index.html)** · **[Decision & EVPI](decision.html)** · **[Domain Trust](domain-trust.html)** · **[Value Learning](value-learning.html)** · **[PGM](pgm.html)** · Apache 2.0
 
 ---
 
@@ -57,7 +57,7 @@ claude mcp add post-graph-rag \
 claude mcp add --transport http post-graph-rag http://localhost:8080/mcp
 ```
 
-Verify inside Claude Code with `/mcp`: you should see `post-graph-rag` connected with 28 tools.
+Verify inside Claude Code with `/mcp`: you should see `post-graph-rag` connected with 31 tools.
 
 ---
 
@@ -233,7 +233,7 @@ POSTGRES_URI="postgresql://localhost:5432/postgres" \
 
 ## 3. Using the MCP: Real Session Walkthrough
 
-Once connected, your assistant has **29 tools**, **6 resources**, and **3 prompts**. You talk to it in plain English, and the assistant chooses the right tool automatically.
+Once connected, your assistant has **31 tools**, **6 resources**, and **3 prompts**. You talk to it in plain English, and the assistant chooses the right tool automatically.
 
 ### Step 1 — Record an architectural decision (`remember`)
 
@@ -348,6 +348,13 @@ The assistant calls `ingest_documents(path="./docs/adr", order_by="filename")`.
 | :--- | :--- |
 | `infer_domain_trust` | Evaluate orthogonal baseline integrity (`signals["trust"]`) vs. domain-scoped competence (`signals["value_credit:<domain>"]`) for an `entity`, `concept`, or `document` against the stored Concept DAG, `disjoint_with` barriers, stakes guards, and bounded 2-hop endorsement walks. |
 
+**Opt-In Bayesian Decision & Active Verification (2):**
+
+| Tool | Purpose |
+| :--- | :--- |
+| `evaluate_decision` | Compose PGM beliefs, Value Learning utility, and Domain Trust guards into a Bayes-optimal `ACT` / `VERIFY` / `ABSTAIN` verdict (`expected_utility_act`, `evpi`, `net_voi`, `dominant_risk_factor`, `rationale`). |
+| `plan_verifications` | Rank explicit candidates or the most uncertain persisted PGM facts by descending net Value of Information (`net_voi`) up to a verification `budget`. |
+
 ### 6 Resources
 
 - `memory://status`: Active `realm`, `space`, embedding backend & dimension, document/entity counts, and database watermark.
@@ -409,6 +416,8 @@ By default, `RAG_REALM` is automatically derived from the git repository root (`
 | `RAG_ENABLE_PGM` | `0` | Set `1` to enable the opt-in Discrete Factor Graph & Belief Propagation layer (`solve_beliefs`, `most_uncertain_facts`, `source_reliability`). |
 | `RAG_USE_PGM_IN_RETRIEVAL` | `0` | Set `1` to run lazy bi-temporal-safe query-time subgraph BP on `recall` (`RAG_PGM_MIN_POSTERIOR`, `RAG_INCLUDE_BELIEFS_IN_CONTEXT`). |
 | `RAG_ENABLE_DOMAIN_TRANSFER` | `0` | Set `1` to enable lazy Concept-DAG cross-domain transfer during `predict_value` / `record_outcome` (tunable via `RAG_DOMAIN_TRANSFER_EMBEDDING_THRESHOLD`, `RAG_DOMAIN_TRANSFER_HIERARCHY_DECAY`, `RAG_DOMAIN_TRANSFER_MAX_HOPS`, `RAG_DOMAIN_TRANSFER_HOP_DECAY`). |
+| `RAG_VALUE_EMPIRICAL_BAYES_PRIOR` | `0` | Set `1` to shrink sparse value predictions toward the continuous-time decayed empirical mean outcome in `(realm, space)` instead of `0.0`. |
+| `RAG_USE_DECISION_POLICY` | `0` | Set `1` to attach compact Bayesian decision tags (`[decision: ACT\|VERIFY\|ABSTAIN \| ...]`) to retrieved items during `recall`. |
 
 ---
 

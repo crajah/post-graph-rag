@@ -17,9 +17,10 @@ Most agent memory stacks are bolted-together museums: a vector DB, a graph DB, a
 - **Predicted vs. Actual Value Learning (`v1.28.0`):** Zero-LLM 3-factor cold-start utility prediction (`V_hat` in 5.4 ms median), immutable PostgreSQL `outcome_events` ledger with scale adapters (`signed`, `unit`, `stars5`), context separation, and attribution-weighted prediction-error credit backpropagation.
 - **Probabilistic Graph Model (`v1.29.0`):** Pure-Python discrete Factor Graphs and damped Loopy Belief Propagation (zero NumPy required) delivering Dawid-Skene latent source reliability (`E[R_d]`), calibrated `posterior_prob` / `entropy_bits` / `conflict_score`, bi-temporal zero-leakage subgraph inference, and counterfactual `query_conditional()`.
 - **Domain-Scoped Transferable Trust (`v1.30.0`):** Concept-DAG and `OntologySpec.disjoint_with` domain transfer (`build_domain_transfer_graph()`, `infer_domain_trust()`) keeping baseline integrity orthogonal to domain competence, transferring smoothly across related domains while enforcing hard `disjoint_with` and `high_stakes_unverified` barriers, coupling per-domain PGM source reliability `R_{p,d}`, and damping empirical transfer factors on prediction misses.
+- **Bayesian Decision Layer & EVPI/VoI Active Verification (`v1.31.0`):** Composes PGM posteriors, Value Learning utility (with opt-in empirical-Bayes `use_empirical_bayes_prior=True`), and Domain Trust guards into Bayes-optimal `ACT` / `VERIFY` / `ABSTAIN` verdicts (`rag.decide()`), budget-constrained active verification queues ranked by net Value of Information (`rag.plan_verifications()`), and decision-annotated retrieval (`QueryParam(use_decision_policy=True)`).
 - **Semantic Concept Overlay & Self-Auditing Ontology:** Acyclic concept DAGs (`is_a`, `part_of`), corpus-grounded dossiers, and PostgreSQL-persisted ontology discovery proposing functional predicates, signatures, and slot audits.
 - **Production governance out of the box:** Batched `source_doc_keys` provenance (zero N+1), `UPDATE`-only zero-`DELETE` document tombstoning for least-privilege PostgreSQL roles, cosine similarity scores on retrieval, and strict `realm`/`space` multi-tenancy.
-- **20-second IDE & agent memory:** [`post-graph-rag-mcp`](post-graph-rag-mcp/) ships **29 MCP tools & 6 resources** for Claude Code, Gemini CLI, Cursor, Windsurf, and VS Code with zero sidecar LLM API keys required.
+- **20-second IDE & agent memory:** [`post-graph-rag-mcp`](post-graph-rag-mcp/) ships **31 MCP tools & 6 resources** for Claude Code, Gemini CLI, Cursor, Windsurf, and VS Code with zero sidecar LLM API keys required.
 
 No separate vector store. No graph engine to operate. One database, one backup, and ACID transactions that span your knowledge graph *and* your application tables.
 
@@ -36,12 +37,13 @@ No separate vector store. No graph engine to operate. One database, one backup, 
 | **Predicted vs. Actual Value learning & credit assignment** | **Yes** | No | No | No | No |
 | **Probabilistic Graph Model (Factor Graphs, BP, Dawid-Skene)** | **Yes** | No | No | No | No |
 | **Domain-Scoped Transferable Trust (`disjoint_with`, `R_{p,d}`)** | **Yes** | No | No | No | No |
+| **Bayesian Decision Layer & EVPI/VoI (`decide`, `plan_verifications`)** | **Yes** | No | No | No | No |
 | **Semantic Concept DAG overlay & self-auditing ontology** | **Yes** | No | No | No | No |
 | **Batched provenance & zero-`DELETE` tombstoning** | **Yes** | No | No | No | No |
 | **Controlled predicate vocabulary + negation flag** | **Yes** | No | No | No | No |
 | **Hierarchical community detection & summaries** | **Yes** | No | No | No | Yes |
 | **ACID transactions spanning graph & app tables** | **Yes** | No | No | No | No |
-| **29-tool zero-key MCP server (local Postgres + ONNX)** | **Yes** | No | No | No | No |
+| **31-tool zero-key MCP server (local Postgres + ONNX)** | **Yes** | No | No | No | No |
 | **License** | **Apache 2.0** | Apache 2.0 | Apache 2.0 (OSS subset) | MIT | MIT |
 
 ---
