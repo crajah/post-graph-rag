@@ -1596,6 +1596,37 @@ def create_mcp_server(
             "signals": {k: v.to_dict() for k, v in all_inf.items()},
         }
 
+    @mcp.tool(
+        name="infer_domain_trust",
+        description=(
+            "Infer orthogonal integrity trust (signals['trust']) and domain-scoped competence "
+            "trust (signals['value_credit:<domain>']) at read time across Concept DAG hierarchy, "
+            "overlaps, hard disjoint_with barriers, and up to 2-hop endorsement chains."
+        ),
+    )
+    async def infer_domain_trust(
+        target: str,
+        domain: str,
+        kind: Literal["entity", "concept", "document"] = "entity",
+        max_hops: int = 2,
+        hop_decay: float = 0.5,
+        domain_stakes: dict[str, str] | None = None,
+        space: str | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate orthogonal integrity and domain-scoped competence trust for a target."""
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        reading = await rag.infer_domain_trust(
+            target,
+            domain,
+            kind=kind,
+            max_hops=max_hops,
+            hop_decay=hop_decay,
+            domain_stakes=domain_stakes,
+            space=target_space,
+        )
+        return reading.to_dict()
+
     # ------------------------------------------ predicted vs. actual value
 
     @mcp.tool(
@@ -1611,6 +1642,7 @@ def create_mcp_server(
         target: str,
         kind: Literal["entity", "concept", "relation", "document"] = "entity",
         context: str | None = None,
+        use_domain_transfer: bool = False,
         space: str | None = None,
     ) -> dict[str, Any]:
         """Predict utility and return realized value, uncertainty, and attribution breakdown."""
@@ -1620,6 +1652,7 @@ def create_mcp_server(
             target,
             kind=kind,
             context=context,
+            use_domain_transfer=use_domain_transfer,
             space=target_space,
         )
         return pred.to_dict()
@@ -1643,6 +1676,7 @@ def create_mcp_server(
         weight: float | None = None,
         backpropagate: bool = True,
         exclude_shared_hubs: bool = True,
+        use_domain_transfer: bool = False,
         space: str | None = None,
     ) -> dict[str, Any]:
         """Record an experienced outcome and return prediction error plus credit updates."""
@@ -1658,6 +1692,7 @@ def create_mcp_server(
             backpropagate=backpropagate,
             exclude_shared_hubs=exclude_shared_hubs,
             scale=scale,
+            use_domain_transfer=use_domain_transfer,
             space=target_space,
         )
         return receipt.to_dict()

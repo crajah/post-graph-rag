@@ -19,6 +19,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, 
 from post_graph import (
     AtMostOneMutexFactor,
     BeliefResult,
+    DomainTransferGraph,
     Edge,
     Factor,
     FactorGraph,
@@ -28,6 +29,7 @@ from post_graph import (
     SolveReport,
     SourceReliabilityFactor,
     UnaryPotentialFactor,
+    normalize_domain_name,
     solve_factor_graph,
 )
 
@@ -39,6 +41,7 @@ DEFAULT_SOURCE_RELIABILITY_VALUES: Tuple[float, ...] = (0.1, 0.3, 0.5, 0.7, 0.9)
 DEFAULT_SIGNAL_BETA: float = 2.0
 DEFAULT_MUTEX_EPSILON: float = 0.01
 DEFAULT_IMPLICATION_EPSILON: float = 0.05
+DEFAULT_DOMAIN_COUPLING_STRENGTH: float = 8.0
 
 _FACT_PREFIX = "edge:relations:"
 _SOURCE_PREFIX = "vertex:documents:"
@@ -53,6 +56,44 @@ def fact_var_id(edge_id: Any) -> str:
 def source_var_id(doc_key: str) -> str:
     """Stable FactorVariable ID for a contributing source document."""
     return f"{_SOURCE_PREFIX}{doc_key}"
+
+
+def domain_source_var_id(doc_key: str, domain: str) -> str:
+    """Stable FactorVariable ID for a domain-conditioned source reliability ``R_{d, domain}``."""
+    return f"{_SOURCE_PREFIX}{doc_key}@{normalize_domain_name(domain)}"
+
+
+def parse_domain_source_var_id(var_id: str) -> Optional[Tuple[str, str]]:
+    """Extract ``(doc_key, domain)`` from a domain-conditioned source variable ID, or None."""
+    if not isinstance(var_id, str) or not var_id.startswith(_SOURCE_PREFIX):
+        return None
+    tail = var_id[len(_SOURCE_PREFIX) :]
+    if "@" not in tail:
+        return None
+    dk, dom = tail.rsplit("@", 1)
+    if not dk or not dom:
+        return None
+    return dk, dom
+
+
+def build_domain_coupling_log_table(
+    affinity: float,
+    *,
+    coupling_strength: float = DEFAULT_DOMAIN_COUPLING_STRENGTH,
+    values: Tuple[float, ...] = DEFAULT_SOURCE_RELIABILITY_VALUES,
+) -> Tuple[Tuple[float, ...], ...]:
+    """Build a ``K x K`` pairwise log-potential table coupling ``R_{d, dom1}`` and ``R_{d, dom2}``.
+
+    Uses a Gaussian quadratic smoothness potential ``-coupling_strength * affinity * (r_i - r_j)^2``
+    so higher domain affinity produces tighter reliability coupling while ``affinity == 0``
+    yields an uninformative flat table (and disjoint domains omit the factor completely).
+    """
+    aff = max(0.0, min(1.0, float(affinity)))
+    lam = max(0.0, float(coupling_strength)) * aff
+    return tuple(
+        tuple(-lam * ((float(ri) - float(rj)) ** 2) for rj in values)
+        for ri in values
+    )
 
 
 def concept_grounding_var_id(entity_id: Any, concept_id: Any) -> str:
@@ -153,6 +194,7 @@ class CompiledRAGFactorGraph:
     edge_var_ids: Dict[str, str] = field(default_factory=dict)
     source_var_ids: Dict[str, str] = field(default_factory=dict)
     edge_doc_keys: Dict[str, List[str]] = field(default_factory=dict)
+    domain_source_var_ids: Dict[Tuple[str, str], str] = field(default_factory=dict)
 
 
 def resolve_evidence_map(
@@ -162,8 +204,9 @@ def resolve_evidence_map(
     """Resolve user-supplied counterfactual evidence keys against compiled variable IDs.
 
     Accepts canonical variable IDs (e.g. ``"edge:relations:42"``,
-    ``"vertex:documents:doc_a"``), bare relation edge IDs (``"42"``), or
-    source document keys (``"doc_a"``).
+    ``"vertex:documents:doc_a"``, ``"vertex:documents:doc_a@restaurant"``),
+    bare relation edge IDs (``"42"``), source document keys (``"doc_a"``),
+    or domain-qualified source keys (``"doc_a@restaurant"``).
     """
     if not evidence:
         return None
@@ -184,6 +227,16 @@ def resolve_evidence_map(
                 resolved[cand_edge] = state
             elif cand_src in compiled.graph.variables:
                 resolved[cand_src] = state
+            elif "@" in key:
+                dk_part, dom_part = key.rsplit("@", 1)
+                dsvid = compiled.domain_source_var_ids.get((dk_part, dom_part.strip().lower()))
+                if dsvid and dsvid in compiled.graph.variables:
+                    resolved[dsvid] = state
+                else:
+                    raise ValueError(
+                        f"Evidence key {raw_key!r} does not match any variable in the compiled "
+                        f"FactorGraph."
+                    )
             else:
                 raise ValueError(
                     f"Evidence key {raw_key!r} does not match any variable in the compiled "
@@ -219,6 +272,10 @@ def compile_rag_factor_graph(
     mutex_epsilon: float = DEFAULT_MUTEX_EPSILON,
     implication_epsilon: float = DEFAULT_IMPLICATION_EPSILON,
     signal_beta: float = DEFAULT_SIGNAL_BETA,
+    domain_transfer_graph: Optional[DomainTransferGraph] = None,
+    edge_domains: Optional[Mapping[str, str]] = None,
+    doc_domain_competence: Optional[Mapping[Tuple[str, str], float]] = None,
+    domain_coupling_strength: float = DEFAULT_DOMAIN_COUPLING_STRENGTH,
 ) -> CompiledRAGFactorGraph:
     """Compile a temporally filtered RAG subgraph (or full space) into a ``FactorGraph``.
 
@@ -299,6 +356,68 @@ def compile_rag_factor_graph(
         compiled.source_var_ids[doc_key] = svid
         return svid
 
+    doc_dom_comp: Dict[Tuple[str, str], float] = {}
+    if doc_domain_competence:
+        for (dk_k, dom_k), val in doc_domain_competence.items():
+            if dk_k and dom_k:
+                canon_d = (
+                    domain_transfer_graph.resolve_domain(dom_k)
+                    if domain_transfer_graph is not None
+                    else normalize_domain_name(dom_k)
+                )
+                doc_dom_comp[(str(dk_k), canon_d)] = float(val)
+
+    doc_domains_seen: Dict[str, Set[str]] = {}
+
+    def _ensure_domain_source_var(doc_key: str, raw_domain: str) -> str:
+        assert domain_transfer_graph is not None
+        canon_dom = domain_transfer_graph.resolve_domain(raw_domain)
+        pair_key = (doc_key, canon_dom)
+        existing = compiled.domain_source_var_ids.get(pair_key)
+        if existing is not None:
+            return existing
+        dsvid = domain_source_var_id(doc_key, canon_dom)
+        stakes = domain_transfer_graph.get_stakes(canon_dom)
+        if pair_key in doc_dom_comp:
+            prior_sig = doc_dom_comp[pair_key]
+        else:
+            # Preserve symmetric high-entropy prior on unseen domains; only negative
+            # baseline integrity pulls prior downward so positive integrity never
+            # spoofs reliability on unseen high-stakes disjoint domains.
+            raw_base = float(doc_trust.get(doc_key, 0.0))
+            prior_sig = min(0.0, raw_base)
+        prior = build_source_prior_log_potentials(
+            trust_signal=prior_sig,
+            signal_beta=signal_beta,
+        )
+        fg.add_variable(
+            FactorVariable(
+                var_id=dsvid,
+                domain=DEFAULT_SOURCE_RELIABILITY_BINS,
+                prior_log_potentials=prior,
+                domain_values=DEFAULT_SOURCE_RELIABILITY_VALUES,
+                kind="source_reliability",
+                target_table="documents",
+                target_id=f"{doc_key}@{canon_dom}",
+                metadata={"doc_key": doc_key, "domain": canon_dom, "stakes": stakes},
+            )
+        )
+        compiled.domain_source_var_ids[pair_key] = dsvid
+        doc_domains_seen.setdefault(doc_key, set()).add(canon_dom)
+        return dsvid
+
+    def _resolve_edge_domain(eid_str: str, edge_payload: Mapping[str, Any]) -> Optional[str]:
+        if domain_transfer_graph is None:
+            return None
+        raw_d: Optional[Any] = None
+        if edge_domains is not None and eid_str in edge_domains:
+            raw_d = edge_domains[eid_str]
+        if raw_d is None:
+            raw_d = edge_payload.get("domain") or edge_payload.get("context")
+        if isinstance(raw_d, str) and raw_d.strip():
+            return domain_transfer_graph.resolve_domain(raw_d)
+        return None
+
     pos_by_subj_pred: Dict[Tuple[str, str], List[Edge]] = {}
     pos_by_pair: Dict[Tuple[str, str], List[Edge]] = {}
     pos_by_triple: Dict[Tuple[str, str, str], List[Edge]] = {}
@@ -346,9 +465,14 @@ def compile_rag_factor_graph(
             )
 
         # Source-to-fact couplings with Noisy-OR corroboration semantics for m >= 2 sources.
+        edge_dom = _resolve_edge_domain(eid, payload)
         m_src = len(doc_keys)
         if m_src == 1:
-            svid = _ensure_source_var(doc_keys[0])
+            svid = (
+                _ensure_domain_source_var(doc_keys[0], edge_dom)
+                if edge_dom is not None
+                else _ensure_source_var(doc_keys[0])
+            )
             fg.add_factor(
                 SourceReliabilityFactor(
                     source_var_id=svid,
@@ -363,7 +487,11 @@ def compile_rag_factor_graph(
             # facts while preserving bidirectional explaining-away into every contributing R_d.
             per_src_w = min(1.0, math.sqrt(2.0 / float(m_src)))
             for dk in doc_keys:
-                svid = _ensure_source_var(dk)
+                svid = (
+                    _ensure_domain_source_var(dk, edge_dom)
+                    if edge_dom is not None
+                    else _ensure_source_var(dk)
+                )
                 fg.add_factor(
                     SourceReliabilityFactor(
                         source_var_id=svid,
@@ -478,6 +606,41 @@ def compile_rag_factor_graph(
             mutex_epsilon=mutex_epsilon,
             implication_epsilon=implication_epsilon,
         )
+
+    # 7. Opt-in cross-domain reliability coupling PairwiseFactor(R_{d, dom1}, R_{d, dom2}).
+    # Strictly omits any factor edge when affinity == 0.0 (including hard disjoint_with barriers).
+    if domain_transfer_graph is not None and doc_domains_seen:
+        for dk, dom_set in sorted(doc_domains_seen.items()):
+            sorted_doms = sorted(dom_set)
+            if len(sorted_doms) < 2:
+                continue
+            for i in range(len(sorted_doms)):
+                d1 = sorted_doms[i]
+                for j in range(i + 1, len(sorted_doms)):
+                    d2 = sorted_doms[j]
+                    a12 = domain_transfer_graph.affinity(d1, d2).affinity
+                    a21 = domain_transfer_graph.affinity(d2, d1).affinity
+                    eff_aff = 0.5 * (a12 + a21) if (a12 > 0.0 and a21 > 0.0) else max(a12, a21)
+                    if eff_aff <= 0.0:
+                        continue
+                    v1 = compiled.domain_source_var_ids[(dk, d1)]
+                    v2 = compiled.domain_source_var_ids[(dk, d2)]
+                    fg.add_factor(
+                        PairwiseFactor(
+                            var_i=v1,
+                            var_j=v2,
+                            log_table=build_domain_coupling_log_table(
+                                eff_aff,
+                                coupling_strength=domain_coupling_strength,
+                            ),
+                            metadata={
+                                "kind": "domain_reliability_transfer",
+                                "doc_key": dk,
+                                "domains": [d1, d2],
+                                "affinity": eff_aff,
+                            },
+                        )
+                    )
 
     return compiled
 
@@ -646,6 +809,7 @@ def _attach_ontology_and_concept_factors(
 
 
 __all__ = [
+    "DEFAULT_DOMAIN_COUPLING_STRENGTH",
     "DEFAULT_IMPLICATION_EPSILON",
     "DEFAULT_MUTEX_EPSILON",
     "DEFAULT_SIGNAL_BETA",
@@ -662,11 +826,14 @@ __all__ = [
     "SolveReport",
     "SourceReliabilityFactor",
     "UnaryPotentialFactor",
+    "build_domain_coupling_log_table",
     "build_source_prior_log_potentials",
     "compile_rag_factor_graph",
     "concept_grounding_var_id",
+    "domain_source_var_id",
     "fact_var_id",
     "format_belief_tag",
+    "parse_domain_source_var_id",
     "parse_fact_edge_id",
     "parse_source_doc_key",
     "resolve_evidence_map",

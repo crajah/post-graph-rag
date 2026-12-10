@@ -6,7 +6,13 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 CONCEPT_HIERARCHY_RELATIONS = ("is_a", "part_of")
-CONCEPT_ASSOCIATION_RELATIONS = ("contrasts_with", "depends_on", "relates_to", "disjoint_with")
+CONCEPT_ASSOCIATION_RELATIONS = (
+    "contrasts_with",
+    "depends_on",
+    "relates_to",
+    "overlaps_with",
+    "disjoint_with",
+)
 ENTITY_CONCEPT_RELATIONS = ("instance_of", "exemplifies", "implements")
 RELATION_CONCEPT_RELATIONS = ("supports", "contradicts")
 COMMUNITY_CONCEPT_RELATIONS = ("covers",)
@@ -409,6 +415,7 @@ class OntologySpec(BaseModel):
     exclusive_predicate_groups: List[List[str]] = Field(default_factory=list)
     predicate_vocabulary: List[str] = Field(default_factory=list)
     predicate_signatures: Dict[str, PredicateSignature] = Field(default_factory=dict)
+    disjoint_with: List[List[str]] = Field(default_factory=list)
     applied_proposals: List[Dict[str, Any]] = Field(default_factory=list)
 
 

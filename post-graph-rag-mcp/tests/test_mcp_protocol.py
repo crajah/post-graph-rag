@@ -44,6 +44,7 @@ EXPECTED_TOOLS = {
     "clear_signal",
     "get_top_by_signal",
     "infer_signals",
+    "infer_domain_trust",
     "predict_value",
     "record_outcome",
     "value_calibration_stats",

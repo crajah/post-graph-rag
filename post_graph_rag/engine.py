@@ -7,7 +7,7 @@ import re
 from copy import copy as _shallow_copy
 from dataclasses import replace as _dc_replace
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from post_graph import Edge, Vertex, WireBytesCallback, evaluate_signal_channel
 from pydantic import BaseModel, Field
@@ -16,6 +16,12 @@ from post_graph_rag.chunking import make_paragraph_chunker
 from post_graph_rag.communities import default_detector, group_by_community
 from post_graph_rag.concepts import ConceptBuilder, concept_embed_text
 from post_graph_rag.config import RAGConfig, _validate_sync_callback
+from post_graph_rag.domain_trust import (
+    DEFAULT_ENDORSEMENT_PREDICATES,
+    DomainTransferGraph,
+    DomainTrustReading,
+    extract_domain_credit_readings,
+)
 from post_graph_rag.errors import EmbeddingError, ExtractionError, RAGError
 from post_graph_rag.extractor import (
     ExtractionResult,
@@ -42,6 +48,7 @@ from post_graph_rag.models import (
 )
 from post_graph_rag.ontology import OntologyApplier, OntologyAuditor, OntologyDiscoverer
 from post_graph_rag.pgm import (
+    DEFAULT_DOMAIN_COUPLING_STRENGTH,
     CompiledRAGFactorGraph,
     SolveReport,
     compile_rag_factor_graph,
@@ -4798,6 +4805,56 @@ Reference Document List:
             now=now,
         )
 
+    # --------------------------------- Domain-Scoped Transferable Trust layer
+
+    async def build_domain_transfer_graph(
+        self,
+        *,
+        space: Optional[str] = None,
+        include_embeddings: bool = True,
+        domain_stakes: Optional[Mapping[str, str]] = None,
+        embedding_threshold: Optional[float] = None,
+        hierarchy_decay: Optional[float] = None,
+        base_graph: Optional[DomainTransferGraph] = None,
+    ) -> DomainTransferGraph:
+        """Build a ``DomainTransferGraph`` automatically from stored Concepts, DAG edges, and OntologySpec."""
+        return await self.store.build_domain_transfer_graph(
+            space=space,
+            include_embeddings=include_embeddings,
+            domain_stakes=domain_stakes,
+            embedding_threshold=embedding_threshold,
+            hierarchy_decay=hierarchy_decay,
+            base_graph=base_graph,
+        )
+
+    async def infer_domain_trust(
+        self,
+        target_id_or_name: Union[str, int],
+        domain: str,
+        *,
+        kind: str = "entity",
+        transfer_graph: Optional[DomainTransferGraph] = None,
+        endorsement_predicates: Sequence[str] = DEFAULT_ENDORSEMENT_PREDICATES,
+        max_hops: Optional[int] = None,
+        hop_decay: Optional[float] = None,
+        domain_stakes: Optional[Mapping[str, str]] = None,
+        space: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> DomainTrustReading:
+        """Infer orthogonal integrity and domain-scoped competence trust at read time."""
+        return await self.store.infer_domain_trust(
+            target_id_or_name,
+            domain,
+            kind=kind,
+            transfer_graph=transfer_graph,
+            endorsement_predicates=endorsement_predicates,
+            max_hops=max_hops,
+            hop_decay=hop_decay,
+            domain_stakes=domain_stakes,
+            space=space,
+            now=now,
+        )
+
     # --------------------------------------- Predicted vs. Actual Value layer
 
     async def predict_value(
@@ -4813,6 +4870,11 @@ Reference Document List:
         w_concept_graph: float = DEFAULT_W_CONCEPT_GRAPH,
         w_knn: float = DEFAULT_W_KNN,
         prior_precision: float = DEFAULT_PRIOR_PRECISION,
+        domain_transfer_graph: Optional[DomainTransferGraph] = None,
+        use_domain_transfer: Optional[bool] = None,
+        endorsement_predicates: Sequence[str] = DEFAULT_ENDORSEMENT_PREDICATES,
+        domain_max_hops: Optional[int] = None,
+        domain_hop_decay: Optional[float] = None,
     ) -> ValuePrediction:
         """Deterministically predict value ``V_hat`` (zero LLM calls) with attribution and uncertainty."""
         return await self.store.predict_value(
@@ -4826,6 +4888,11 @@ Reference Document List:
             w_concept_graph=w_concept_graph,
             w_knn=w_knn,
             prior_precision=prior_precision,
+            domain_transfer_graph=domain_transfer_graph,
+            use_domain_transfer=use_domain_transfer,
+            endorsement_predicates=endorsement_predicates,
+            domain_max_hops=domain_max_hops,
+            domain_hop_decay=domain_hop_decay,
         )
 
     async def record_outcome(
@@ -4846,6 +4913,10 @@ Reference Document List:
         space: Optional[str] = None,
         observed_at: Optional[datetime] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        domain_transfer_graph: Optional[DomainTransferGraph] = None,
+        use_domain_transfer: Optional[bool] = None,
+        damp_empirical_affinity: bool = True,
+        empirical_damping: float = 0.5,
     ) -> OutcomeReceipt:
         """Record an experienced outcome and backpropagate prediction-error credit."""
         return await self.store.record_outcome(
@@ -4864,6 +4935,10 @@ Reference Document List:
             space=space,
             observed_at=observed_at,
             metadata=metadata,
+            domain_transfer_graph=domain_transfer_graph,
+            use_domain_transfer=use_domain_transfer,
+            damp_empirical_affinity=damp_empirical_affinity,
+            empirical_damping=empirical_damping,
         )
 
     async def get_outcome_history(
@@ -5222,6 +5297,10 @@ Reference Document List:
         *,
         include_superseded: bool = False,
         include_concepts: Optional[bool] = None,
+        domain_transfer_graph: Optional[DomainTransferGraph] = None,
+        edge_domains: Optional[Mapping[str, str]] = None,
+        use_domain_transfer: bool = False,
+        domain_coupling_strength: float = DEFAULT_DOMAIN_COUPLING_STRENGTH,
     ) -> CompiledRAGFactorGraph:
         """Compile all active relations, sources, signals, and ontology rules in a space."""
         target_space = space or self.config.space or "default"
@@ -5256,6 +5335,31 @@ Reference Document List:
             include_concepts=use_concepts_eff,
         )
 
+        active_dtg = domain_transfer_graph
+        if active_dtg is None and use_domain_transfer:
+            active_dtg = await self.store.build_domain_transfer_graph(space=target_space)
+
+        doc_domain_comp: Optional[Dict[Tuple[str, str], float]] = None
+        if active_dtg is not None and self.config.enable_signals:
+            comp_accum: Dict[Tuple[str, str], List[float]] = {}
+            sig_now = datetime.now(timezone.utc)
+            for doc_v in all_docs:
+                payload = doc_v.payload if isinstance(doc_v.payload, dict) else {}
+                if payload.get("tombstoned_at") or payload.get("tombstoned"):
+                    continue
+                dk = payload.get("doc_key")
+                if not dk or not doc_v.signals:
+                    continue
+                readings = extract_domain_credit_readings(
+                    doc_v.signals, now=sig_now, transfer_graph=active_dtg
+                )
+                for dom_k, (val, _z, _ch) in readings.items():
+                    comp_accum.setdefault((str(dk), dom_k), []).append(val)
+            if comp_accum:
+                doc_domain_comp = {
+                    k: (sum(vals) / len(vals)) for k, vals in comp_accum.items() if vals
+                }
+
         return compile_rag_factor_graph(
             active_edges,
             edge_doc_keys,
@@ -5269,6 +5373,10 @@ Reference Document List:
             entity_concept_edges=ground,
             concept_name_to_id=name_to_id,
             mutex_epsilon=self.config.pgm_mutex_epsilon,
+            domain_transfer_graph=active_dtg,
+            edge_domains=edge_domains,
+            doc_domain_competence=doc_domain_comp,
+            domain_coupling_strength=domain_coupling_strength,
         )
 
     async def solve_beliefs(
@@ -5278,6 +5386,10 @@ Reference Document List:
         evidence: Optional[Dict[str, str]] = None,
         include_superseded: bool = False,
         include_concepts: Optional[bool] = None,
+        domain_transfer_graph: Optional[DomainTransferGraph] = None,
+        edge_domains: Optional[Mapping[str, str]] = None,
+        use_domain_transfer: bool = False,
+        domain_coupling_strength: float = DEFAULT_DOMAIN_COUPLING_STRENGTH,
     ) -> SolveReport:
         """Compile the full space Factor Graph, run BP, and persist converged marginals.
 
@@ -5289,6 +5401,10 @@ Reference Document List:
             space=target_space,
             include_superseded=include_superseded,
             include_concepts=include_concepts,
+            domain_transfer_graph=domain_transfer_graph,
+            edge_domains=edge_domains,
+            use_domain_transfer=use_domain_transfer,
+            domain_coupling_strength=domain_coupling_strength,
         )
         resolved_evidence = resolve_evidence_map(evidence, compiled)
         return await self.store.solve_and_persist_beliefs(
