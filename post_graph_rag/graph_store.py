@@ -113,6 +113,29 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _parse_utc_datetime(value: Any) -> Optional[datetime]:
+    """Parse an ISO-8601 string or datetime into a UTC-aware datetime, or None."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _entity_snapshot_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract the presentation fields captured in append-only entity history."""
+    return {
+        "name": payload.get("name") or "",
+        "type": payload.get("type") or "",
+        "description": payload.get("description") or "",
+        "aliases": list(payload.get("aliases") or []),
+    }
+
+
 class RAGGraphStore:
     def __init__(
         self,
@@ -1179,6 +1202,96 @@ class RAGGraphStore:
         """Alias for :meth:`find_entity_by_name`."""
         return await self.find_entity_by_name(name, space=space)
 
+    async def _record_entity_snapshot(
+        self,
+        entity_id: str,
+        snapshot: Dict[str, Any],
+        *,
+        timestamp: Optional[Union[str, datetime]] = None,
+    ) -> None:
+        """Append an entity state snapshot to ``entities_data`` via post-graph.
+
+        Degrades cleanly to a no-op if the realm's ``entities`` table was
+        provisioned with ``history=False``.
+        """
+        ts = _parse_utc_datetime(timestamp) if timestamp is not None else None
+        try:
+            await self.client.add_vertex_data(
+                "entities",
+                realm=self.realm,
+                vertex_id=str(entity_id),
+                payload=snapshot,
+                timestamp=ts,
+                embedding=None,
+            )
+        except TableNotFoundError:
+            logger.debug(
+                "entities_data table not present in realm %r; skipping entity snapshot.",
+                self.realm,
+            )
+
+    async def get_entity_history(
+        self,
+        entity_id: str,
+        *,
+        limit: Optional[int] = None,
+    ) -> List[Any]:
+        """Return append-only entity snapshots (newest first) via post-graph.
+
+        Returns an empty list when the table has no history shadow table or no
+        recorded snapshots (for example, pre-existing graphs indexed before
+        entity history snapshotting was enabled).
+        """
+        try:
+            return await self.client.get_vertex_data(
+                "entities",
+                realm=self.realm,
+                vertex_id=str(entity_id),
+                limit=limit,
+                include_embedding=False,
+            )
+        except TableNotFoundError:
+            return []
+
+    async def get_entity_mentioning_documents(
+        self,
+        entity_id: str,
+        *,
+        space: Optional[str] = None,
+    ) -> List[Vertex]:
+        """Return live non-tombstoned document chunks mentioning *entity_id*.
+
+        Uses post-graph's ``get_neighbors`` abstraction over ``doc_mentions``
+        with zero raw SQL.
+        """
+        target_space = space or self.space
+        try:
+            neighbors = await self.client.get_neighbors(
+                realm=self.realm,
+                vertex_table="entities",
+                vertex_id=str(entity_id),
+                edge_tables=["doc_mentions"],
+                direction="in",
+            )
+        except TableNotFoundError:
+            return []
+
+        docs: List[Vertex] = []
+        seen: Set[str] = set()
+        for doc_v, _edge in neighbors:
+            did = str(doc_v.id)
+            if did in seen:
+                continue
+            if target_space and target_space != RESERVED_SPACE_ALL:
+                if (doc_v.space or "default") != target_space:
+                    continue
+            doc_payload = doc_v.payload if isinstance(doc_v.payload, dict) else {}
+            if doc_payload.get("tombstoned_at") or doc_payload.get("tombstoned"):
+                continue
+            seen.add(did)
+            docs.append(doc_v)
+        return docs
+
     async def upsert_entity(
         self,
         name: str,
@@ -1187,18 +1300,26 @@ class RAGGraphStore:
         embedding: List[float],
         space: Optional[str] = None,
         aliases: Optional[List[str]] = None,
+        *,
+        believed_at: Optional[Union[str, datetime]] = None,
     ) -> Vertex:
         """Upsert an entity vertex, resolving by canonical name or alias.
 
         Without this, every mention of an entity creates a fresh vertex, so the same
         real-world entity appearing in two documents ends up as two disconnected
-        nodes — which defeats cross-document graph traversal.
+        nodes, which defeats cross-document graph traversal.
 
         Merge policy: a more specific value never loses to a placeholder. The
         engine creates bare ``Concept`` stubs for triple endpoints that were not
         returned as full entities, and those must not overwrite a real type or
         description recorded earlier. The longer of two competing canonical names
         wins, so 'Babbage' upgrades to 'Charles Babbage' rather than the reverse.
+
+        Append-only state snapshots are recorded in ``entities_data`` via
+        post-graph's ``add_vertex_data`` API on initial creation and whenever
+        canonical name, type, description, or aliases change, enabling exact
+        point-in-time historical description reconstruction under
+        ``as_believed_at``.
         """
         target_space = space or self.space
         if target_space == RESERVED_SPACE_ALL:
@@ -1206,6 +1327,7 @@ class RAGGraphStore:
                 f"'{RESERVED_SPACE_ALL}' is a query-time filter only and cannot be written to."
             )
         incoming_aliases = [a for a in (aliases or []) if a and a.strip()]
+        believed_dt = _parse_utc_datetime(believed_at) if believed_at is not None else None
 
         existing = await self.find_entity_by_name(name, space=target_space)
         if existing is None:
@@ -1214,26 +1336,38 @@ class RAGGraphStore:
                 if existing is not None:
                     break
 
+        created: Optional[Vertex] = None
         if existing is None:
-            payload = {
+            payload: Dict[str, Any] = {
                 "name": name,
                 "type": entity_type,
                 "description": description,
                 "aliases": sorted({a for a in incoming_aliases if a.lower() != name.lower()}),
             }
+            if believed_dt is not None:
+                payload["first_seen_at"] = believed_dt.isoformat()
+                payload["last_believed_at"] = believed_dt.isoformat()
             try:
-                return await self.client.upsert_vertex(
+                created = await self.client.upsert_vertex(
                     "entities",
                     realm=self.realm,
                     space=target_space,
                     payload=payload,
-                    embedding=embedding
+                    embedding=embedding,
                 )
             except Exception:
                 # Lost a race against a concurrent writer inserting the same name.
                 existing = await self.find_entity_by_name(name, space=target_space)
                 if existing is None:
                     raise
+
+        if created is not None:
+            await self._record_entity_snapshot(
+                created.id,
+                _entity_snapshot_payload(payload),
+                timestamp=believed_dt or created.created_at,
+            )
+            return created
 
         prev = existing.payload or {}
         prev_name = prev.get("name") or name
@@ -1252,21 +1386,74 @@ class RAGGraphStore:
         if description and len(description) > len(merged_desc):
             merged_desc = description
 
+        prev_snap = _entity_snapshot_payload(prev)
         payload = {
             "name": canonical,
             "type": merged_type,
             "description": merged_desc,
             "aliases": merged_aliases,
         }
+        new_snap = _entity_snapshot_payload(payload)
+        changed = new_snap != prev_snap
 
-        return await self.client.upsert_vertex(
+        backfilled_earlier = False
+        if believed_dt is not None:
+            prev_first = _parse_utc_datetime(prev.get("first_seen_at") or prev.get("t_created"))
+            if prev_first is None and existing.created_at is not None:
+                prev_first = _parse_utc_datetime(existing.created_at)
+            if prev_first is None or believed_dt < prev_first:
+                payload["first_seen_at"] = believed_dt.isoformat()
+                backfilled_earlier = prev_first is not None and believed_dt < prev_first
+            prev_last = _parse_utc_datetime(prev.get("last_believed_at"))
+            if prev_last is None or believed_dt > prev_last:
+                payload["last_believed_at"] = believed_dt.isoformat()
+
+        if changed:
+            # Backfill a baseline snapshot for pre-existing entities created
+            # before entity history snapshotting was enabled so post-cutoff
+            # mutations preserve their pre-cutoff description.
+            prior_history = await self.get_entity_history(existing.id, limit=1)
+            if not prior_history:
+                baseline_ts = (
+                    _parse_utc_datetime(prev.get("first_seen_at") or prev.get("t_created"))
+                    or _parse_utc_datetime(existing.created_at)
+                    or _parse_utc_datetime(existing.updated_at)
+                )
+                await self._record_entity_snapshot(
+                    existing.id,
+                    prev_snap,
+                    timestamp=baseline_ts,
+                )
+
+        updated = await self.client.upsert_vertex(
             "entities",
             realm=self.realm,
             vertex_id=existing.id,
             space=target_space,
             payload=payload,
-            embedding=embedding
+            embedding=embedding,
         )
+
+        if backfilled_earlier:
+            earlier_snap = _entity_snapshot_payload({
+                "name": name,
+                "type": entity_type,
+                "description": description,
+                "aliases": sorted({a for a in incoming_aliases if a.lower() != name.lower()}),
+            })
+            await self._record_entity_snapshot(
+                updated.id,
+                earlier_snap,
+                timestamp=believed_dt,
+            )
+        elif changed:
+            await self._record_entity_snapshot(
+                updated.id,
+                new_snap,
+                timestamp=believed_dt or updated.updated_at,
+            )
+
+        return updated
 
     # ------------------------------------------------------------------- edges
 
@@ -1315,6 +1502,8 @@ class RAGGraphStore:
         valid_from: Optional[str] = None,
         valid_to: Optional[str] = None,
         source_chunk: Optional[str] = None,
+        *,
+        t_created: Optional[Union[str, datetime]] = None,
     ) -> Edge:
         """Upsert an active same-polarity relation, or open a new belief epoch.
 
@@ -1346,6 +1535,9 @@ class RAGGraphStore:
         ]
         active_matches.sort(key=lambda e: int(e.id), reverse=True)
         existing = active_matches[0] if active_matches else None
+
+        created_dt = _parse_utc_datetime(t_created) if t_created is not None else None
+        created_stamp = created_dt.isoformat() if created_dt is not None else _utc_now()
 
         if existing is not None:
             prev = existing.payload or {}
@@ -1379,7 +1571,7 @@ class RAGGraphStore:
                 # Re-observing a relation does not restart its transaction time:
                 # the system has believed it since the first observation, and
                 # resetting this would erase that from the record.
-                "t_created": prev.get("t_created") or _utc_now(),
+                "t_created": prev.get("t_created") or created_stamp,
                 "t_expired": prev.get("t_expired"),
             })
 
@@ -1426,10 +1618,10 @@ class RAGGraphStore:
             "valid_from": valid_from,
             "valid_to": valid_to,
             # Transaction time: when this system came to believe it. The two are
-            # independent — a filing published in 2024 can assert something true
-            # in 2019 — and collapsing them makes "what did we believe last
+            # independent (a filing published in 2024 can assert something true
+            # in 2019), and collapsing them makes "what did we believe last
             # March" unanswerable, which is the question an audit asks.
-            "t_created": _utc_now(),
+            "t_created": created_stamp,
             "t_expired": None,
         }
         return await self.client.add_edge(
