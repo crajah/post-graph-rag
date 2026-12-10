@@ -23,6 +23,7 @@ from post_graph_rag import (
     OntologyProposal,
     QueryParam,
     Triple,
+    format_decision_tag,
 )
 from post_graph_rag.models import document_key
 from pydantic import BaseModel, Field
@@ -1643,6 +1644,7 @@ def create_mcp_server(
         kind: Literal["entity", "concept", "relation", "document"] = "entity",
         context: str | None = None,
         use_domain_transfer: bool = False,
+        use_empirical_bayes_prior: bool | None = None,
         space: str | None = None,
     ) -> dict[str, Any]:
         """Predict utility and return realized value, uncertainty, and attribution breakdown."""
@@ -1653,6 +1655,7 @@ def create_mcp_server(
             kind=kind,
             context=context,
             use_domain_transfer=use_domain_transfer,
+            use_empirical_bayes_prior=use_empirical_bayes_prior,
             space=target_space,
         )
         return pred.to_dict()
@@ -1800,6 +1803,92 @@ def create_mcp_server(
             "space": target_space,
             "count": len(sources),
             "sources": sources,
+        }
+
+    # ---------------------------------------------- Bayesian Decision Layer
+
+    @mcp.tool(
+        name="evaluate_decision",
+        description=(
+            "Compute a Bayes-optimal ACT / VERIFY / ABSTAIN verdict with exact closed-form "
+            "expected utility EU(ACT), Expected Value of Perfect Information (EVPI), and net "
+            "Value of Information (VoI) by composing live PGM beliefs, Value Learning, and "
+            "Domain-Scoped Transferable Trust."
+        ),
+    )
+    async def evaluate_decision(
+        target: str,
+        kind: Literal["entity", "concept", "relation", "document"] = "entity",
+        domain: str | None = None,
+        stakes: Literal["low", "medium", "high"] | None = None,
+        use_pgm: bool | None = None,
+        use_value_learning: bool | None = None,
+        use_domain_transfer: bool | None = None,
+        space: str | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate Bayes-optimal action, expected utility, EVPI, and net VoI for a target."""
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        verdict = await rag.decide(
+            target,
+            kind=kind,
+            domain=domain,
+            stakes=stakes,
+            space=target_space,
+            use_pgm=use_pgm,
+            use_value_learning=use_value_learning,
+            use_domain_transfer=use_domain_transfer,
+        )
+        return {
+            "space": target_space,
+            "tag": format_decision_tag(verdict).strip(),
+            **verdict.to_dict(),
+        }
+
+    @mcp.tool(
+        name="plan_verifications",
+        description=(
+            "Plan an optimal active-verification queue within budget ordered by exact net "
+            "Value of Information (VoI = EVPI - verify_cost). When candidates is omitted, "
+            "automatically pulls the highest-uncertainty persisted PGM factual claims."
+        ),
+    )
+    async def plan_verifications(
+        candidates: list[str] | None = None,
+        kind: Literal["entity", "concept", "relation", "document"] = "entity",
+        domain: str | None = None,
+        stakes: Literal["low", "medium", "high"] | None = None,
+        budget: int = 5,
+        include_zero_voi: bool = False,
+        use_pgm: bool | None = None,
+        use_value_learning: bool | None = None,
+        use_domain_transfer: bool | None = None,
+        space: str | None = None,
+    ) -> dict[str, Any]:
+        """Return up to budget highest-VoI verification verdicts ordered by net_voi descending."""
+        rag = await mgr.get_rag()
+        target_space = space or cfg.default_space
+        eff_budget = max(0, int(budget))
+        cand_pairs = [(c, kind) for c in candidates] if candidates is not None else None
+        verdicts = await rag.plan_verifications(
+            candidates=cand_pairs,
+            domain=domain,
+            stakes=stakes,
+            budget=eff_budget,
+            space=target_space,
+            include_zero_voi=include_zero_voi,
+            use_pgm=use_pgm,
+            use_value_learning=use_value_learning,
+            use_domain_transfer=use_domain_transfer,
+        )
+        return {
+            "space": target_space,
+            "budget": eff_budget,
+            "count": len(verdicts),
+            "verdicts": [
+                {"tag": format_decision_tag(v).strip(), **v.to_dict()}
+                for v in verdicts
+            ],
         }
 
     # --------------------------------------------------------------- resources

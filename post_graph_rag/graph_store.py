@@ -23,14 +23,22 @@ from post_graph import (
 )
 
 from post_graph_rag.config import RAGConfig, _validate_sync_callback
+from post_graph_rag.decision import (
+    DecisionInput,
+    DecisionVerdict,
+    StakesLossMatrix,
+    evaluate_decision,
+)
 from post_graph_rag.domain_trust import (
     DEFAULT_ENDORSEMENT_PREDICATES,
+    VALID_DOMAIN_STAKES,
     DomainTransferGraph,
     DomainTrustReading,
     build_domain_transfer_graph_from_records,
     collect_transferred_source_domains,
     evaluate_domain_trust,
     merge_chunk_signals,
+    normalize_domain_name,
 )
 from post_graph_rag.errors import SchemaError
 from post_graph_rag.extractor import date_sort_key, normalise_predicate
@@ -49,6 +57,7 @@ from post_graph_rag.models import (
     DocumentStats,
     OntologySpec,
 )
+from post_graph_rag.pgm import fact_var_id, source_var_id
 from post_graph_rag.signals import (
     SIGNAL_VERTEX_TABLES,
     VALID_SIGNAL_SCOPES,
@@ -6259,6 +6268,8 @@ class RAGGraphStore:
         w_concept_graph: float = DEFAULT_W_CONCEPT_GRAPH,
         w_knn: float = DEFAULT_W_KNN,
         prior_precision: float = DEFAULT_PRIOR_PRECISION,
+        prior_mean: Optional[float] = None,
+        use_empirical_bayes_prior: Optional[bool] = None,
         domain_transfer_graph: Optional[DomainTransferGraph] = None,
         use_domain_transfer: Optional[bool] = None,
         endorsement_predicates: Sequence[str] = DEFAULT_ENDORSEMENT_PREDICATES,
@@ -6273,6 +6284,26 @@ class RAGGraphStore:
         norm_kind, target_table, target_id, target_name, target_obj, eff_space = (
             await self._resolve_value_target(target_id_or_name, kind=kind, space=space)
         )
+
+        # Resolve optional empirical-Bayes prior mean strictly when opted in.
+        eff_eb = (
+            bool(use_empirical_bayes_prior)
+            if use_empirical_bayes_prior is not None
+            else bool(self.config.use_empirical_bayes_prior)
+        )
+        if prior_mean is not None:
+            eff_prior_mean = float(prior_mean)
+        elif eff_eb:
+            pm, cnt = await self.client.get_outcome_prior_mean(
+                self.realm,
+                context=eff_ctx,
+                space=eff_space,
+                half_life_seconds=hl_sec,
+                as_of=ts_now,
+            )
+            eff_prior_mean = pm if cnt > 0 else 0.0
+        else:
+            eff_prior_mean = 0.0
 
         # Resolve opt-in DomainTransferGraph (strictly inactive unless requested or configured).
         active_dtg: Optional[DomainTransferGraph] = None
@@ -6751,6 +6782,7 @@ class RAGGraphStore:
             w_concept_graph=w_concept_graph,
             w_knn=w_knn,
             prior_precision=prior_precision,
+            prior_mean=eff_prior_mean,
             now=ts_now,
             domain_trust=domain_trust_summary,
             high_stakes_unverified=high_stakes_unverified,
@@ -6765,16 +6797,42 @@ class RAGGraphStore:
         context: Optional[str] = None,
         space: Optional[str] = None,
         now: Optional[datetime] = None,
+        prior_mean: Optional[float] = None,
+        use_empirical_bayes_prior: Optional[bool] = None,
     ) -> Dict[str, ValuePrediction]:
         """Predict values for a batch of retrieved IDs of *kind* in ``(realm, space)``."""
         clean_ids = list(dict.fromkeys(str(i) for i in ids if i is not None))
         if not clean_ids:
             return {}
+        eff_eb = (
+            bool(use_empirical_bayes_prior)
+            if use_empirical_bayes_prior is not None
+            else bool(self.config.use_empirical_bayes_prior)
+        )
+        batch_pm: Optional[float] = prior_mean
+        if batch_pm is None and eff_eb:
+            ts_now = now if now is not None else datetime.now(timezone.utc)
+            eff_space = space if space is not None else self.space
+            pm, cnt = await self.client.get_outcome_prior_mean(
+                self.realm,
+                context=normalize_value_context(context),
+                space=eff_space,
+                half_life_seconds=self._value_half_life_seconds(),
+                as_of=ts_now,
+            )
+            batch_pm = pm if cnt > 0 else 0.0
+
         out: Dict[str, ValuePrediction] = {}
         for item_id in clean_ids:
             try:
                 pred = await self.predict_value(
-                    item_id, kind=kind, context=context, space=space, now=now
+                    item_id,
+                    kind=kind,
+                    context=context,
+                    space=space,
+                    now=now,
+                    prior_mean=batch_pm,
+                    use_empirical_bayes_prior=False,
                 )
                 out[item_id] = pred
             except Exception as exc:
@@ -7236,3 +7294,350 @@ class RAGGraphStore:
             }
             out.append(item)
         return out
+
+    # ----------------------------------------------- opt-in Bayesian Decision Layer
+
+    def _resolve_configured_domain_stakes(self, domain: Optional[str]) -> Optional[str]:
+        if domain is None or not self.config.domain_stakes:
+            return None
+        norm = normalize_domain_name(domain)
+        for k, v in self.config.domain_stakes.items():
+            if k and normalize_domain_name(str(k)) == norm:
+                st = str(v or "").strip().lower()
+                if st in VALID_DOMAIN_STAKES:
+                    return st
+        return None
+
+    async def decide(
+        self,
+        target_id_or_name: Union[str, int],
+        *,
+        kind: str = "entity",
+        domain: Optional[str] = None,
+        stakes: Optional[str] = None,
+        space: Optional[str] = None,
+        transfer_graph: Optional[DomainTransferGraph] = None,
+        loss_matrices: Optional[Mapping[str, StakesLossMatrix]] = None,
+        use_pgm: Optional[bool] = None,
+        use_value_learning: Optional[bool] = None,
+        use_domain_transfer: Optional[bool] = None,
+        now: Optional[datetime] = None,
+    ) -> DecisionVerdict:
+        """Compose live PGM belief, Value Learning, and Domain Trust into a Bayes-optimal verdict."""
+        ts_now = now if now is not None else datetime.now(timezone.utc)
+        eff_domain = normalize_value_context(domain)
+        norm_kind, _target_table, target_id, target_name, target_obj, eff_space = (
+            await self._resolve_value_target(target_id_or_name, kind=kind, space=space)
+        )
+
+        # Resolve human-readable label (format relation triples via post-graph vertex lookup).
+        label = target_name or str(target_id)
+        if norm_kind == "relation" and isinstance(target_obj, Edge):
+            try:
+                eps = await self.client.get_vertices_by_ids(
+                    "entities",
+                    self.realm,
+                    [str(target_obj.from_id), str(target_obj.to_id)],
+                    space=eff_space,
+                    payload_fields=["name"],
+                    include_embedding=False,
+                    include_signals=False,
+                )
+                ep_names = {
+                    str(v.id): str((v.payload or {}).get("name") or v.id) for v in eps
+                }
+            except TableNotFoundError:
+                ep_names = {}
+            src_lbl = ep_names.get(str(target_obj.from_id), str(target_obj.from_id))
+            tgt_lbl = ep_names.get(str(target_obj.to_id), str(target_obj.to_id))
+            label = f"{src_lbl} --[{target_obj.relation_type}]--> {tgt_lbl}"
+
+        eff_pgm = bool(use_pgm) if use_pgm is not None else bool(self.config.enable_pgm)
+        eff_val = (
+            bool(use_value_learning)
+            if use_value_learning is not None
+            else bool(self.config.enable_value_learning)
+        )
+        eff_dt = (
+            bool(use_domain_transfer)
+            if use_domain_transfer is not None
+            else bool(self.config.enable_domain_transfer or transfer_graph is not None)
+        )
+
+        # 1. PGM belief (persisted belief for relation, incident relations for entity, or source doc).
+        posterior_prob = 1.0
+        entropy_bits = 0.0
+        conflict_score = 0.0
+        if eff_pgm:
+            if norm_kind == "relation":
+                beliefs = await self.get_persisted_beliefs(
+                    var_ids=[fact_var_id(target_id)],
+                    space=eff_space,
+                )
+                if beliefs:
+                    b = beliefs[0]
+                    posterior_prob = float(b.p_true if b.p_true is not None else 0.5)
+                    entropy_bits = float(b.entropy_bits)
+                    conflict_score = float(b.conflict_score)
+            elif norm_kind == "entity":
+                try:
+                    incident = await self.client.get_edges_for_vertices(
+                        "relations",
+                        self.realm,
+                        [target_id],
+                        direction="both",
+                        space=eff_space,
+                        limit=50,
+                        include_embedding=False,
+                        include_signals=False,
+                    )
+                except TableNotFoundError:
+                    incident = []
+                active_ids = [
+                    str(e.id)
+                    for e in incident
+                    if not (
+                        isinstance(e.payload, dict)
+                        and (e.payload.get("dormant_since") or e.payload.get("superseded_by"))
+                    )
+                ]
+                if active_ids:
+                    beliefs = await self.get_persisted_beliefs(
+                        var_ids=[fact_var_id(eid) for eid in active_ids],
+                        space=eff_space,
+                    )
+                    if beliefs:
+                        posterior_prob = sum(
+                            float(b.p_true if b.p_true is not None else 0.5) for b in beliefs
+                        ) / len(beliefs)
+                        entropy_bits = max(float(b.entropy_bits) for b in beliefs)
+                        conflict_score = max(float(b.conflict_score) for b in beliefs)
+            elif norm_kind == "document" and isinstance(target_obj, Vertex):
+                doc_key = (target_obj.payload or {}).get("doc_key")
+                if doc_key:
+                    beliefs = await self.get_persisted_beliefs(
+                        var_ids=[source_var_id(str(doc_key))],
+                        space=eff_space,
+                    )
+                    if beliefs:
+                        b = beliefs[0]
+                        posterior_prob = float(
+                            b.expected_value if b.expected_value is not None else 0.5
+                        )
+                        entropy_bits = float(b.entropy_bits)
+                        conflict_score = float(b.conflict_score)
+
+        # 2. DomainTransferGraph and stakes resolution.
+        active_dtg: Optional[DomainTransferGraph] = None
+        if transfer_graph is not None:
+            active_dtg = transfer_graph
+        elif eff_dt and eff_domain is not None:
+            active_dtg = await self.build_domain_transfer_graph(space=eff_space)
+
+        if stakes is not None:
+            eff_stakes = str(stakes).strip().lower()
+            if eff_stakes not in VALID_DOMAIN_STAKES:
+                raise ValueError(
+                    f"Invalid stakes {stakes!r}. Expected one of {sorted(VALID_DOMAIN_STAKES)}."
+                )
+        elif active_dtg is not None and eff_domain is not None:
+            eff_stakes = active_dtg.get_stakes(eff_domain)
+        else:
+            eff_stakes = self._resolve_configured_domain_stakes(eff_domain) or "low"
+
+        # 3. Value Learning prediction (strictly opt-in).
+        pred: Optional[ValuePrediction] = None
+        if eff_val:
+            dtg_for_val = active_dtg
+            if dtg_for_val is not None and eff_domain is not None and stakes is not None:
+                dtg_for_val = DomainTransferGraph.from_dict(dtg_for_val.to_dict())
+                dtg_for_val.set_stakes(eff_domain, eff_stakes)
+            pred = await self.predict_value(
+                target_id,
+                kind=norm_kind,
+                context=eff_domain,
+                space=eff_space,
+                now=ts_now,
+                domain_transfer_graph=dtg_for_val,
+                use_domain_transfer=eff_dt,
+            )
+
+        # 4. Domain Trust reading (strictly opt-in).
+        dt_reading: Optional[DomainTrustReading] = None
+        competence_trust: Optional[float] = None
+        integrity_trust: Optional[float] = None
+        high_stakes_unverified = False
+
+        if (
+            eff_domain is not None
+            and (eff_dt or transfer_graph is not None)
+            and norm_kind in ("entity", "document", "concept")
+        ):
+            dt_reading = await self.infer_domain_trust(
+                target_id,
+                eff_domain,
+                kind=norm_kind,
+                transfer_graph=active_dtg,
+                domain_stakes=({eff_domain: eff_stakes} if stakes is not None else None),
+                space=eff_space,
+                now=ts_now,
+            )
+            competence_trust = float(dt_reading.competence_trust)
+            integrity_trust = float(dt_reading.integrity_trust)
+            if stakes is None:
+                eff_stakes = dt_reading.stakes
+
+            if pred is not None and pred.domain_trust is not None:
+                has_any_direct = (
+                    dt_reading.has_direct_evidence
+                    or pred.observation_count > 0
+                    or (
+                        not pred.high_stakes_unverified
+                        and bool(pred.domain_trust.get("sources"))
+                    )
+                )
+                high_stakes_unverified = (eff_stakes == "high") and (not has_any_direct)
+            else:
+                high_stakes_unverified = (
+                    (eff_stakes == "high")
+                    and (not dt_reading.has_direct_evidence)
+                    and (pred is None or pred.observation_count == 0)
+                )
+        elif pred is not None and pred.high_stakes_unverified:
+            high_stakes_unverified = True
+        elif (
+            eff_stakes == "high"
+            and eff_domain is not None
+            and (eff_dt or transfer_graph is not None)
+            and (pred is None or pred.observation_count == 0)
+        ):
+            high_stakes_unverified = True
+
+        # 5. Compose predicted utility V and value uncertainty sigma_V cleanly.
+        has_value_evidence = pred is not None and (
+            pred.observation_count > 0
+            or pred.realized_value is not None
+            or abs(pred.effective_value) > 1e-9
+        )
+        has_dt_evidence = dt_reading is not None and (
+            dt_reading.has_direct_evidence
+            or dt_reading.has_transferred_evidence
+            or dt_reading.has_multihop_evidence
+        )
+
+        if has_value_evidence and pred is not None:
+            predicted_value = float(pred.effective_value)
+            value_uncertainty = float(pred.uncertainty)
+        elif has_dt_evidence and dt_reading is not None:
+            predicted_value = float(dt_reading.effective_trust)
+            value_uncertainty = float(dt_reading.uncertainty)
+        elif norm_kind == "relation" and eff_pgm:
+            predicted_value = 1.0
+            value_uncertainty = 0.0
+        elif pred is not None:
+            predicted_value = float(pred.effective_value)
+            value_uncertainty = float(pred.uncertainty)
+        elif eff_pgm and not high_stakes_unverified:
+            predicted_value = 1.0
+            value_uncertainty = 0.0
+        elif dt_reading is not None:
+            predicted_value = 0.0
+            value_uncertainty = float(dt_reading.uncertainty)
+        else:
+            predicted_value = 0.0
+            value_uncertainty = 0.0
+
+        decision_input = DecisionInput(
+            item_id=f"{norm_kind}:{target_id}",
+            label=label,
+            domain=eff_domain,
+            stakes=eff_stakes,
+            posterior_prob=max(0.0, min(1.0, posterior_prob)),
+            entropy_bits=max(0.0, entropy_bits),
+            conflict_score=max(0.0, min(1.0, conflict_score)),
+            predicted_value=max(-1.0, min(1.0, predicted_value)),
+            value_uncertainty=max(0.0, value_uncertainty),
+            competence_trust=competence_trust,
+            integrity_trust=integrity_trust,
+            high_stakes_unverified=high_stakes_unverified,
+        )
+        return evaluate_decision(decision_input, loss_matrices=loss_matrices)
+
+    async def plan_verifications(
+        self,
+        *,
+        candidates: Optional[Sequence[Union[str, int, Tuple[Union[str, int], str], Mapping[str, Any]]]] = None,
+        domain: Optional[str] = None,
+        stakes: Optional[str] = None,
+        budget: int = 5,
+        space: Optional[str] = None,
+        transfer_graph: Optional[DomainTransferGraph] = None,
+        loss_matrices: Optional[Mapping[str, StakesLossMatrix]] = None,
+        include_zero_voi: bool = False,
+        use_pgm: Optional[bool] = None,
+        use_value_learning: Optional[bool] = None,
+        use_domain_transfer: Optional[bool] = None,
+        now: Optional[datetime] = None,
+    ) -> List[DecisionVerdict]:
+        """Rank candidate targets or uncertain PGM facts by net Value of Information within *budget*."""
+        if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
+            raise ValueError(f"budget must be an integer >= 0, got {budget!r}.")
+        if budget == 0:
+            return []
+
+        verdicts: List[DecisionVerdict] = []
+        if candidates is not None:
+            for item in candidates:
+                if isinstance(item, tuple) and len(item) == 2:
+                    tgt, item_kind = item[0], str(item[1])
+                elif isinstance(item, Mapping) and "target" in item:
+                    tgt, item_kind = item["target"], str(item.get("kind", "entity"))
+                else:
+                    tgt, item_kind = item, "entity"
+                verdict = await self.decide(
+                    tgt,
+                    kind=item_kind,
+                    domain=domain,
+                    stakes=stakes,
+                    space=space,
+                    transfer_graph=transfer_graph,
+                    loss_matrices=loss_matrices,
+                    use_pgm=use_pgm,
+                    use_value_learning=use_value_learning,
+                    use_domain_transfer=use_domain_transfer,
+                    now=now,
+                )
+                verdicts.append(verdict)
+        else:
+            target_space = space if space is not None else self.space
+            beliefs = await self.get_most_uncertain_beliefs(
+                space=target_space,
+                target_table="relations",
+                kind="fact",
+                limit=max(20, budget * 4),
+            )
+            facts = await self.enrich_fact_beliefs(beliefs, space=target_space)
+            eff_pgm = True if use_pgm is None else use_pgm
+            for fact in facts:
+                eid = fact.get("edge_id")
+                if not eid:
+                    continue
+                verdict = await self.decide(
+                    eid,
+                    kind="relation",
+                    domain=domain,
+                    stakes=stakes,
+                    space=target_space,
+                    transfer_graph=transfer_graph,
+                    loss_matrices=loss_matrices,
+                    use_pgm=eff_pgm,
+                    use_value_learning=use_value_learning,
+                    use_domain_transfer=use_domain_transfer,
+                    now=now,
+                )
+                verdicts.append(verdict)
+
+        if not include_zero_voi:
+            verdicts = [v for v in verdicts if v.net_voi > 0.0]
+        verdicts.sort(key=lambda v: (-v.net_voi, -v.evpi, v.item_id))
+        return verdicts[:budget]

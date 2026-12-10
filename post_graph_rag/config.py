@@ -729,6 +729,18 @@ class RAGConfig:
     )
     domain_stakes: Dict[str, str] = field(default_factory=dict)
 
+    # Opt-in Empirical-Bayes outcome prior and Bayesian Decision Layer.
+    # Both default to False so existing deployments pay zero extra queries and
+    # observe identical baseline retrieval behavior unless opted in.
+    use_empirical_bayes_prior: bool = field(
+        default_factory=lambda: _env("RAG_VALUE_EMPIRICAL_BAYES_PRIOR", "0").lower()
+        in ("1", "true", "yes")
+    )
+    use_decision_policy: bool = field(
+        default_factory=lambda: _env("RAG_USE_DECISION_POLICY", "0").lower()
+        in ("1", "true", "yes")
+    )
+
     def __post_init__(self) -> None:
         _validate_sync_callback(self.on_usage, "on_usage")
         _validate_sync_callback(self.on_wire_bytes, "on_wire_bytes")

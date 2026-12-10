@@ -188,6 +188,9 @@ class QueryParam:
     min_posterior_prob: Optional[float] = None  # Optional posterior floor in [0, 1] when PGM is active
     include_beliefs_in_context: Optional[bool] = None  # Render calibrated belief tags into synthesis prompts
     pgm_evidence: Optional[Dict[str, str]] = None      # Counterfactual evidence clamping map for BP
+    use_decision_policy: Optional[bool] = None         # Annotate retrieved context with Bayesian decision verdicts
+    decision_domain: Optional[str] = None              # Optional domain label for decision stakes/trust evaluation
+    decision_stakes: Optional[str] = None              # Optional stakes override ("low", "medium", "high")
 
 
 @dataclass

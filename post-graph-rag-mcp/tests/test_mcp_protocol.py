@@ -51,6 +51,8 @@ EXPECTED_TOOLS = {
     "solve_beliefs",
     "most_uncertain_facts",
     "source_reliability",
+    "evaluate_decision",
+    "plan_verifications",
 }
 
 EXPECTED_RESOURCES = {

@@ -9,6 +9,19 @@ from post_graph_rag.communities import (
 )
 from post_graph_rag.concepts import ConceptBuilder, cluster_by_embedding, concept_embed_text
 from post_graph_rag.config import RAGConfig
+from post_graph_rag.decision import (
+    DEFAULT_STAKES_LOSS_MATRICES,
+    VALID_DECISION_ACTIONS,
+    DecisionInput,
+    DecisionVerdict,
+    StakesLossMatrix,
+    compute_evpi,
+    evaluate_decision,
+    expected_utility_act,
+    format_decision_tag,
+    plan_verifications,
+    rank_by_expected_utility,
+)
 from post_graph_rag.deltas import CorpusDelta
 from post_graph_rag.domain_trust import (
     DEFAULT_DEPENDS_ON_WEIGHT,
@@ -367,4 +380,15 @@ __all__ = [
     "extract_domain_credit_readings",
     "merge_chunk_signals",
     "normalize_domain_name",
+    "DEFAULT_STAKES_LOSS_MATRICES",
+    "VALID_DECISION_ACTIONS",
+    "StakesLossMatrix",
+    "DecisionInput",
+    "DecisionVerdict",
+    "expected_utility_act",
+    "compute_evpi",
+    "evaluate_decision",
+    "rank_by_expected_utility",
+    "plan_verifications",
+    "format_decision_tag",
 ]

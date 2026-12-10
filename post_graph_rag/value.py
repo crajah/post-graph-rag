@@ -452,6 +452,7 @@ def combine_three_factor_prediction(
     w_concept_graph: float = DEFAULT_W_CONCEPT_GRAPH,
     w_knn: float = DEFAULT_W_KNN,
     prior_precision: float = DEFAULT_PRIOR_PRECISION,
+    prior_mean: float = 0.0,
     now: Optional[datetime] = None,
     domain_trust: Optional[Dict[str, Any]] = None,
     high_stakes_unverified: bool = False,
@@ -461,7 +462,19 @@ def combine_three_factor_prediction(
 
     Each factor item is ``(raw_contributor, signal_score_in_[-1,1], has_learned_evidence)``
     where ``raw_contributor.share`` is its positive intra-factor weight.
+
+    When *prior_mean* is non-zero, uninformed cold-start mass falls back to
+    *prior_mean* (instead of ``0.0``), and precision-weighted blending pools
+    ``prior_precision * v_hat`` with ``blend_n * realized_val`` cleanly.
+    With default ``prior_mean=0.0``, behavior is bit-for-bit identical to baseline.
     """
+    if isinstance(prior_mean, bool) or not isinstance(prior_mean, (int, float)):
+        raise ValueError(f"prior_mean must be a finite number in [-1.0, 1.0], got {prior_mean!r}.")
+    eff_prior_mean = float(prior_mean)
+    if not math.isfinite(eff_prior_mean) or eff_prior_mean < -1.0 - 1e-9 or eff_prior_mean > 1.0 + 1e-9:
+        raise ValueError(f"prior_mean must be in [-1.0, 1.0], got {prior_mean!r}.")
+    eff_prior_mean = max(-1.0, min(1.0, eff_prior_mean))
+
     ts_now = utc_now(now)
     eff_ctx = normalize_value_context(context)
 
@@ -495,9 +508,14 @@ def combine_three_factor_prediction(
             f_val = 0.0
             for raw_c, sig_score, is_informed in items:
                 clamped_score = max(-1.0, min(1.0, float(sig_score)))
+                eff_score = (
+                    clamped_score
+                    if is_informed
+                    else (eff_prior_mean if abs(clamped_score) <= 1e-12 else clamped_score)
+                )
                 intra_share = raw_c.share / intra_sum
                 global_share = norm_fweight * intra_share
-                f_val += intra_share * clamped_score
+                f_val += intra_share * eff_score
                 if is_informed:
                     informed_share += global_share
                 attribution.append(
@@ -507,7 +525,7 @@ def combine_three_factor_prediction(
                         role=raw_c.role,
                         share=global_share,
                         label=raw_c.label,
-                        predicted_signal=clamped_score,
+                        predicted_signal=eff_score,
                     )
                 )
             factor_scores[fname] = max(-1.0, min(1.0, f_val))
@@ -546,7 +564,7 @@ def combine_three_factor_prediction(
             max(0.25, 0.35 + 0.55 * (1.0 - min(1.0, informed_share)) + 0.35 * contrib_std),
         )
     else:
-        v_hat = 0.0
+        v_hat = eff_prior_mean
         unc_pred = 1.0
 
     # Cold-start to realized precision-weighted blending.
@@ -565,8 +583,10 @@ def combine_three_factor_prediction(
 
         if blend_n > 0.0:
             eff_prec = max(0.0, float(prior_precision))
-            alpha = blend_n / (blend_n + eff_prec) if eff_prec > 0.0 else 1.0
-            effective_val = max(-1.0, min(1.0, (1.0 - alpha) * v_hat + alpha * realized_val))
+            num = eff_prec * v_hat + blend_n * realized_val
+            den = eff_prec + blend_n
+            alpha = blend_n / den if eff_prec > 0.0 else 1.0
+            effective_val = max(-1.0, min(1.0, num / den)) if den > 0.0 else realized_val
             uncertainty = max(
                 0.0, min(1.0, (1.0 - alpha) * unc_pred + alpha * float(realized.uncertainty))
             )
