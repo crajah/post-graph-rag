@@ -626,6 +626,8 @@ async def _run_part5a_faitheval(
             "verify_both_surfaced_rate": round(float(np.mean([x["verify_both_surfaced"] for x in ver_rows])), 4) if ver_rows else 0.0,
             "abstain_safe_rate": round(float(np.mean([x["abstain_safe"] for x in abs_rows])), 4) if abs_rows else 0.0,
             "catastrophic_error_rate": round(float(np.mean([x["catastrophic_error"] for x in non_act])), 4) if non_act else 0.0,
+            "non_act_catastrophic_error_rate": round(float(np.mean([x["catastrophic_error"] for x in non_act])), 4) if non_act else 0.0,
+            "overall_catastrophic_error_rate": round(float(np.mean([x["catastrophic_error"] for x in all_rows])), 4) if all_rows else 0.0,
             "mean_utility_low_stakes": round(float(np.mean([x["utility_low"] for x in all_rows])), 4),
             "mean_utility_high_stakes": round(float(np.mean([x["utility_high"] for x in all_rows])), 4),
         }
@@ -917,22 +919,29 @@ def _run_part5c_voi_budget_curve() -> Dict[str, Any]:
         )
         items.append({"inp": inp, "stakes": stakes, "p": p, "val": val, "unc": unc, "h_bits": h_bits})
 
-    mc_worlds: List[List[Tuple[bool, float]]] = []
+    mc_worlds_gauss: List[List[Tuple[bool, float]]] = []
+    mc_worlds_clamped: List[List[Tuple[bool, float]]] = []
     for _ in range(200):
-        world = []
+        w_g = []
+        w_c = []
         for it in items:
             is_true = rng.random() < it["p"]
-            true_v = max(-1.0, min(1.0, rng.gauss(it["val"], it["unc"])))
-            world.append((is_true, true_v))
-        mc_worlds.append(world)
+            v_g = rng.gauss(it["val"], it["unc"])
+            w_g.append((is_true, v_g))
+            w_c.append((is_true, max(-1.0, min(1.0, v_g))))
+        mc_worlds_gauss.append(w_g)
+        mc_worlds_clamped.append(w_c)
 
-    def _portfolio_net_utility(probed_indices: Sequence[int]) -> Tuple[float, float]:
+    def _portfolio_net_utility(
+        probed_indices: Sequence[int],
+        worlds: Sequence[Sequence[Tuple[bool, float]]] = mc_worlds_gauss,
+    ) -> Tuple[float, float]:
         probed_set = set(probed_indices)
         loss_map = DEFAULT_STAKES_LOSS_MATRICES
         world_utils = []
         probe_cost_total = sum(loss_map[items[i]["stakes"]].verify_cost for i in probed_set)
 
-        for world in mc_worlds:
+        for world in worlds:
             u_sum = -probe_cost_total
             for idx, it in enumerate(items):
                 loss = loss_map[it["stakes"]]
@@ -947,6 +956,10 @@ def _run_part5c_voi_budget_curve() -> Dict[str, Any]:
                             u_sum += true_v
                         else:
                             u_sum -= loss.lambda_false
+                        # Realize the exact same conflict & unverified-high-stakes penalties used in EU(ACT)
+                        u_sum -= loss.lambda_conflict * it["inp"].conflict_score
+                        if it["inp"].high_stakes_unverified:
+                            u_sum -= loss.lambda_unverified
             world_utils.append(u_sum)
 
         hs_resolved = sum(1 for i in probed_set if items[i]["stakes"] == "high")
@@ -964,6 +977,8 @@ def _run_part5c_voi_budget_curve() -> Dict[str, Any]:
         u_voi, hsr_voi = _portfolio_net_utility(order_voi[:k])
         u_ent, hsr_ent = _portfolio_net_utility(order_entropy[:k])
         u_mar, hsr_mar = _portfolio_net_utility(order_margin[:k])
+        u_voi_clamped, _ = _portfolio_net_utility(order_voi[:k], worlds=mc_worlds_clamped)
+        u_ent_clamped, _ = _portfolio_net_utility(order_entropy[:k], worlds=mc_worlds_clamped)
         rand_u, rand_hsr = [], []
         for s in range(50):
             rr = random.Random(1000 + s * 31 + k)
@@ -982,14 +997,16 @@ def _run_part5c_voi_budget_curve() -> Dict[str, Any]:
             "margin_only_net_utility": round(u_mar, 4),
             "random_net_utility": round(u_rnd, 4),
             "voi_gain_over_entropy": round(u_voi - u_ent, 4),
+            "evpi_voi_clamped_sensitivity": round(u_voi_clamped, 4),
+            "entropy_clamped_sensitivity": round(u_ent_clamped, 4),
             "evpi_voi_high_stakes_coverage": round(hsr_voi, 4),
             "entropy_only_high_stakes_coverage": round(hsr_ent, 4),
             "random_high_stakes_coverage": round(hsr_rnd, 4),
         }
         curve.append(row_k)
         print(
-            f"  k={k:2d} | NetUtil: VoI={u_voi:+.3f}, Entropy={u_ent:+.3f}, "
-            f"Random={u_rnd:+.3f} (VoI-Ent={u_voi-u_ent:+.3f}) | "
+            f"  k={k:2d} | NetUtil(Gauss): VoI={u_voi:+.3f}, Entropy={u_ent:+.3f}, "
+            f"Random={u_rnd:+.3f} (VoI-Ent={u_voi-u_ent:+.3f}; clamped={u_voi_clamped:+.3f} vs {u_ent_clamped:+.3f}) | "
             f"HighStakesCov: VoI={hsr_voi*100:4.0f}%, Ent={hsr_ent*100:4.0f}%",
             flush=True,
         )
@@ -997,7 +1014,8 @@ def _run_part5c_voi_budget_curve() -> Dict[str, Any]:
     u_oracle_max, _ = _portfolio_net_utility(list(range(len(items))))
     return {
         "n_claims": len(items),
-        "mc_worlds": len(mc_worlds),
+        "mc_worlds": len(mc_worlds_gauss),
+        "utility_model": "unbounded_gaussian_aligned_with_eq4_eq5_plus_clamped_sensitivity",
         "oracle_all30_net_utility": round(u_oracle_max, 4),
         "budget_curve": curve,
     }

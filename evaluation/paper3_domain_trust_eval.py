@@ -349,8 +349,8 @@ async def run_suite3(args: argparse.Namespace) -> Dict[str, Any]:
                 space=sp,
                 domain_stakes={"high_stakes_advisory": "high"},
             )
-            # Embedding-only transfer graph WITHOUT disjoint barriers and loose cosine threshold
-            dtg_nobarrier = DomainTransferGraph(embedding_threshold=0.35, hierarchy_decay=0.6)
+            # Embedding-only transfer graph WITHOUT disjoint barriers using the exact 0.65 production default
+            dtg_nobarrier = DomainTransferGraph(embedding_threshold=0.65, hierarchy_decay=0.6)
             for cname in EPINIONS_CATS.values():
                 dtg_nobarrier.set_embedding(cname, _emb(f"{cname} product reviews and recommendations"))
             dtg_nobarrier.add_overlap("restaurants_and_gourmet", "movies", 0.62)
@@ -584,11 +584,13 @@ async def run_suite3(args: argparse.Namespace) -> Dict[str, Any]:
             if rd_2.has_multihop_evidence and (rd_2.competence_trust * score_val > 0):
                 pos_2hop_recovered += 1
 
-        # Asymmetric-negative clamping test (40 chains with distrusted intermediary -0.85 endorsing bad/negative actor -0.85)
+        # Asymmetric-negative clamping test (40 chains with distrusted intermediary endorsing bad/negative actor)
         double_neg_v130_violations = 0
         double_neg_guha_b2_violations = 0
         double_neg_guha_onestep_violations = 0
         clamped_vals = []
+        guha_b2_matrix_vals = []
+        guha_onestep_matrix_vals = []
         for idx in range(40):
             v_bad_src = await rag.store.upsert_entity(f"neg_src_{idx}", "User", "Distrusted reviewer", _emb(f"neg src {idx}"), space=sp_3c)
             v_bad_mid = await rag.store.upsert_entity(f"neg_mid_{idx}", "User", "Distrusted intermediary", _emb(f"neg mid {idx}"), space=sp_3c)
@@ -598,17 +600,24 @@ async def run_suite3(args: argparse.Namespace) -> Dict[str, Any]:
             await rag.store.add_relation(v_bad_src, v_bad_mid, "trusts", space=sp_3c, confidence=0.9)
             await rag.store.add_relation(v_bad_mid, v_tgt, "trusts", space=sp_3c, confidence=0.9)
 
-            # Guha et al. (WWW 2004) Multiplicative B^2 propagation (B = T - D):
-            # B_01 = -0.85, B_12 = -0.85 -> (B^2)_02 = (-0.85)*(-0.85) = +0.7225 > 0 (sign flip!)
-            guha_b2_val = (-0.85) * (-0.85)
-            if guha_b2_val > 0.0:
+            # Real 3x3 matrix evaluation of Guha et al. (WWW 2004) over this chain's stored trust/distrust readings:
+            # Nodes 0 = observer/target, 1 = bad_mid (distrusted), 2 = bad_src (distrusted in movies)
+            rd_mid_direct = await rag.infer_domain_trust(f"neg_mid_{idx}", "movies", transfer_graph=dtg_3c, max_hops=0, space=sp_3c)
+            rd_src_direct = await rag.infer_domain_trust(f"neg_src_{idx}", "movies", transfer_graph=dtg_3c, max_hops=0, space=sp_3c)
+            d_01 = max(0.0, -rd_mid_direct.integrity_trust)
+            t_01 = max(0.0, rd_mid_direct.integrity_trust)
+            d_12 = max(0.0, -rd_src_direct.competence_trust)
+            t_12 = max(0.0, rd_src_direct.competence_trust)
+            T_mat = np.array([[0.0, t_01, 0.0], [0.0, 0.0, t_12], [0.0, 0.0, 0.0]], dtype=float)
+            D_mat = np.array([[0.0, d_01, 0.0], [0.0, 0.0, d_12], [0.0, 0.0, 0.0]], dtype=float)
+            B_mat = T_mat - D_mat
+            guha_b2_val = float((B_mat @ B_mat)[0, 2])
+            guha_onestep_val = float((T_mat @ T_mat - T_mat @ D_mat)[0, 2])
+            guha_b2_matrix_vals.append(guha_b2_val)
+            guha_onestep_matrix_vals.append(guha_onestep_val)
+            if guha_b2_val > 1e-6:
                 double_neg_guha_b2_violations += 1
-
-            # Guha et al. (WWW 2004, Sec. 4.2) One-Step Distrust (T^2 - T*D):
-            # Only propagates through positive T edges (T_01=0, D_01=0.85 -> T*D = 0.0, no sign flip,
-            # but still lacks domain-scoped barriers as measured in Part 3B!)
-            guha_onestep_val = 0.0 * 0.0 - 0.0 * 0.85
-            if guha_onestep_val > 0.0:
+            if guha_onestep_val > 1e-6:
                 double_neg_guha_onestep_violations += 1
 
             rd_neg = await rag.infer_domain_trust(f"neg_tgt_{idx}", "movies", transfer_graph=dtg_3c, max_hops=2, space=sp_3c)

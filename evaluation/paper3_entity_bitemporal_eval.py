@@ -444,6 +444,14 @@ async def run_suite4(args: argparse.Namespace) -> Dict[str, Any]:
         v130_tot = sum(r["arm_c_v130_total_entities"] for r in per_query)
         v130_leak = sum(r["arm_c_v130_leaking_entities"] for r in per_query)
 
+        v129_leak_queries = sum(1 for r in per_query if r["arm_b_v129_leaking_entities"] > 0)
+        v130_leak_queries = sum(1 for r in per_query if r["arm_c_v130_leaking_entities"] > 0)
+        _, fisher_p_queries = fisher_exact(
+            [
+                [v129_leak_queries, max(0, len(per_query) - v129_leak_queries)],
+                [v130_leak_queries, max(0, len(per_query) - v130_leak_queries)],
+            ]
+        )
         _, fisher_p_all = fisher_exact(
             [[v129_leak, max(0, v129_tot - v129_leak)], [v130_leak, max(0, v130_tot - v130_leak)]]
         )
@@ -494,6 +502,9 @@ async def run_suite4(args: argparse.Namespace) -> Dict[str, Any]:
                 "arm_c_v130_future_relations": sum(r["arm_c_v130_future_relations"] for r in per_query),
                 "arm_c_v130_dossiers_nonnull": sum(r["arm_c_v130_dossiers_nonnull"] for r in per_query),
                 "arm_c_v130_dossiers_suppressed": sum(r["arm_c_v130_dossiers_suppressed"] for r in per_query),
+                "arm_b_v129_leaking_queries": v129_leak_queries,
+                "arm_c_v130_leaking_queries": v130_leak_queries,
+                "fisher_exact_p_queries": float(fisher_p_queries),
                 "fisher_exact_p_all_entities": float(fisher_p_all),
                 "fisher_exact_p_shared_entities": float(fisher_p_shared),
                 "arm_b_v129_answer_leak_queries": v129_ans_leaks,

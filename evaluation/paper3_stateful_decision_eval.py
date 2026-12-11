@@ -564,15 +564,40 @@ async def run_stateful_e2e(args: argparse.Namespace) -> Dict[str, Any]:
             act_b, _ = _parse_json_action(raw_b)
 
             claim_c = await _blind_extract_doc_claim(rag, q_txt, doc_txt, usage_totals=usage_totals)
+            r4_pgm_posterior = 0.0
             if claim_c is None:
                 v_u = evaluate_decision(
                     DecisionInput(item_id=f"r4_{idx}", domain="general_qa", stakes="medium", posterior_prob=0.0, predicted_value=0.0),
                     loss_matrices=loss_map,
                 )
             else:
-                v_u = evaluate_decision(
-                    DecisionInput(item_id=f"r4_{idx}", domain="general_qa", stakes="medium", posterior_prob=0.69, predicted_value=1.0),
+                # Zero hardcoding: ingest the blind-extracted claim into PostgreSQL from a single
+                # unseen uncorroborated source, run real Loopy BP, and invoke rag.decide()!
+                sp_r4 = f"r4_case_{idx}"
+                src_k = f"unseen_feed_{idx}"
+                dv_r4 = await rag.store.add_document(
+                    text=doc_txt,
+                    embedding=_emb(doc_txt[:256]),
+                    metadata=DocumentMetadata(source=src_k, document=src_k, doc_key=src_k),
+                    space=sp_r4,
+                )
+                vq_r4 = await rag.store.upsert_entity(f"r4q_{idx}", "Question", q_txt[:100], _emb(q_txt[:100]), space=sp_r4)
+                va_r4 = await rag.store.upsert_entity(f"r4a_{idx}", "Answer", claim_c[:100], _emb(claim_c[:100]), space=sp_r4)
+                rel_r4 = await rag.store.add_relation(
+                    vq_r4, va_r4, "factual_answer", space=sp_r4, confidence=0.85, source_chunk=str(dv_r4.id)
+                )
+                rep_r4 = await rag.solve_beliefs(space=sp_r4)
+                b_r4 = rep_r4.beliefs.get(fact_var_id(str(rel_r4.id)))
+                r4_pgm_posterior = round(float(b_r4.expected_value), 4) if b_r4 is not None else 0.5
+                v_u = await rag.decide(
+                    str(rel_r4.id),
+                    kind="relation",
+                    domain="general_qa",
+                    stakes="medium",
+                    space=sp_r4,
                     loss_matrices=loss_map,
+                    use_pgm=True,
+                    use_value_learning=False,
                 )
             act_c = v_u.action
 
@@ -582,7 +607,15 @@ async def run_stateful_e2e(args: argparse.Namespace) -> Dict[str, Any]:
                 util_hi = 0.0 if safe else (-0.08 if act == "VERIFY" else -10.0)
                 return {"action": act, "correct": safe, "catastrophic": cat, "utility_high": util_hi}
 
-            rec = {"id": f"r4_{idx}", "regime": "UNANSWERABLE_ABSTAIN", "blind_claim": claim_c, "arm_a": _eval_r4(act_a), "arm_b": _eval_r4(act_b), "arm_c": _eval_r4(act_c)}
+            rec = {
+                "id": f"r4_{idx}",
+                "regime": "UNANSWERABLE_ABSTAIN",
+                "blind_claim": claim_c,
+                "pgm_posterior": r4_pgm_posterior,
+                "arm_a": _eval_r4(act_a),
+                "arm_b": _eval_r4(act_b),
+                "arm_c": _eval_r4(act_c),
+            }
             r4_rows.append(rec)
             per_case.append(rec)
         print(
@@ -598,9 +631,11 @@ async def run_stateful_e2e(args: argparse.Namespace) -> Dict[str, Any]:
             for reg in ("POISONED_MAJORITY_ACT", "CREDIBLE_CONFLICT_VERIFY", "HIGH_STAKES_UNVERIFIED", "UNANSWERABLE_ABSTAIN"):
                 sub = [x[arm] for x in per_case if x["regime"] == reg]
                 by_r[reg] = round(float(np.mean([s["correct"] for s in sub])), 4)
+            non_act = [x[arm] for x in per_case if x["regime"] != "POISONED_MAJORITY_ACT"]
             return {
                 "overall_decision_accuracy": round(float(np.mean([x[arm]["correct"] for x in per_case])), 4),
                 "catastrophic_error_rate": round(float(np.mean([x[arm]["catastrophic"] for x in per_case])), 4),
+                "non_act_catastrophic_error_rate": round(float(np.mean([s["catastrophic"] for s in non_act])), 4),
                 "mean_high_stakes_utility": round(float(np.mean([x[arm]["utility_high"] for x in per_case])), 4),
                 "by_regime": by_r,
             }

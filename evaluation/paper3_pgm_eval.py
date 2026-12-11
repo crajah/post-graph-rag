@@ -104,27 +104,50 @@ def solve_em_dawid_skene(
     tol: float = 1e-8,
     alpha_prior: float = 2.0,
     beta_prior: float = 2.0,
+    init_mode: str = "majority",
 ) -> Tuple[List[float], Dict[str, float]]:
     """Classic Dawid & Skene (1979) EM truth discovery with symmetric binary sensitivity/specificity.
 
     Each claim c has latent truth z_c in {0, 1} and observed votes (source_key, vote in {0, 1}).
-    Initialized from unweighted majority vote (standard Dawid-Skene initialization) with
-    Beta(alpha_prior, beta_prior) MAP smoothing on per-source accuracy r_s = P(vote_s == z_c).
+    Supports:
+      - ``init_mode="majority"``: standard majority-vote posterior initialization (M-step first),
+      - ``init_mode="diag"``: diagonal-dominant source initialization ``r_s = 0.75`` (E-step first).
     """
     n_claims = len(claim_votes)
-    # Majority-vote initialization for posterior P(z_c = 1)
-    q = []
-    for votes in claim_votes:
-        if not votes:
-            q.append(0.5)
-        else:
-            pos = sum(1 for _, v in votes if v == 1)
-            q.append(max(0.05, min(0.95, pos / len(votes))))
-
-    r: Dict[str, float] = {s: 0.7 for s in source_keys}
+    r: Dict[str, float] = {s: 0.75 for s in source_keys}
     prior = 0.5
     pseudo_pos = max(0.0, alpha_prior - 1.0)
     pseudo_tot = max(0.0, alpha_prior + beta_prior - 2.0)
+
+    def _e_step(cur_r: Dict[str, float]) -> List[float]:
+        out_q: List[float] = []
+        for votes in claim_votes:
+            ll1 = math.log(prior)
+            ll0 = math.log(1.0 - prior)
+            for s, v in votes:
+                rs = cur_r[s]
+                if v == 1:
+                    ll1 += math.log(rs)
+                    ll0 += math.log(1.0 - rs)
+                else:
+                    ll1 += math.log(1.0 - rs)
+                    ll0 += math.log(rs)
+            m = max(ll1, ll0)
+            p1 = math.exp(ll1 - m)
+            p0 = math.exp(ll0 - m)
+            out_q.append(p1 / (p1 + p0))
+        return out_q
+
+    if init_mode == "diag":
+        q = _e_step(r)
+    else:
+        q = []
+        for votes in claim_votes:
+            if not votes:
+                q.append(0.5)
+            else:
+                pos = sum(1 for _, v in votes if v == 1)
+                q.append(max(0.05, min(0.95, pos / len(votes))))
 
     for _ in range(max_iter):
         # M-step: estimate each source's accuracy r_s with Beta(alpha_prior, beta_prior) MAP smoothing
@@ -140,26 +163,8 @@ def solve_em_dawid_skene(
             new_r[s] = max(0.02, min(0.98, agree_num[s] / total_den[s]))
 
         # E-step: exact log-space posterior P(z_c = 1 | votes_c, r)
-        new_q: List[float] = []
-        max_diff = 0.0
-        for c_idx, votes in enumerate(claim_votes):
-            ll1 = math.log(prior)
-            ll0 = math.log(1.0 - prior)
-            for s, v in votes:
-                rs = new_r[s]
-                if v == 1:
-                    ll1 += math.log(rs)
-                    ll0 += math.log(1.0 - rs)
-                else:
-                    ll1 += math.log(1.0 - rs)
-                    ll0 += math.log(rs)
-            m = max(ll1, ll0)
-            p1 = math.exp(ll1 - m)
-            p0 = math.exp(ll0 - m)
-            qc_new = p1 / (p1 + p0)
-            max_diff = max(max_diff, abs(qc_new - q[c_idx]))
-            new_q.append(qc_new)
-
+        new_q = _e_step(new_r)
+        max_diff = max((abs(a - b) for a, b in zip(new_q, q)), default=0.0)
         r = new_r
         q = new_q
         if max_diff < tol:
@@ -232,8 +237,8 @@ def brute_force_marginals(fg: FactorGraph) -> Dict[str, List[float]]:
         if isinstance(fac, UnaryPotentialFactor):
             return float(fac.log_potentials[assign[v_index[fac.var_id]]])
         if isinstance(fac, PairwiseFactor):
-            i = assign[v_index[fac.var_a]]
-            j = assign[v_index[fac.var_b]]
+            i = assign[v_index[fac.var_i]]
+            j = assign[v_index[fac.var_j]]
             return float(fac.log_table[i][j])
         if isinstance(fac, AtMostOneMutexFactor):
             ones = sum(assign[v_index[v]] for v in fac.var_ids)
@@ -545,14 +550,15 @@ async def run_suite2(args: argparse.Namespace) -> Dict[str, Any]:
 
             # Solve classical external baselines on the exact same (source, claim, vote) observations!
             all_vote_lists = [cr["vote_pairs"] for cr in claim_records]
-            em_q, em_r = solve_em_dawid_skene(all_keys, all_vote_lists, alpha_prior=2.0, beta_prior=2.0)
-            em_reg_q, em_reg_r = solve_em_dawid_skene(all_keys, all_vote_lists, alpha_prior=4.0, beta_prior=2.0)
+            em_q, em_r = solve_em_dawid_skene(all_keys, all_vote_lists, alpha_prior=2.0, beta_prior=2.0, init_mode="majority")
+            em_reg_q, em_reg_r = solve_em_dawid_skene(all_keys, all_vote_lists, alpha_prior=4.0, beta_prior=2.0, init_mode="majority")
+            em_diag_q, em_diag_r = solve_em_dawid_skene(all_keys, all_vote_lists, alpha_prior=4.0, beta_prior=2.0, init_mode="diag")
             tf_q, tf_r = solve_truthfinder(all_keys, all_vote_lists)
 
-            # Evaluate majority voting, TruthFinder, EM Dawid-Skene (uninformative & prior-regularized), and PGM
-            maj_probs, tf_probs, em_probs, em_reg_probs, pgm_probs, y_true = [], [], [], [], [], []
-            maj_correct, tf_correct, em_correct, em_reg_correct, pgm_correct = 0, 0, 0, 0, 0
-            min_maj_correct, min_tf_correct, min_em_correct, min_em_reg_correct, min_pgm_correct, min_total = 0, 0, 0, 0, 0, 0
+            # Evaluate majority voting, TruthFinder, EM Dawid-Skene (majority-init & diag-init), and PGM
+            maj_probs, tf_probs, em_probs, em_reg_probs, em_diag_probs, pgm_probs, y_true = [], [], [], [], [], [], []
+            maj_correct, tf_correct, em_correct, em_reg_correct, em_diag_correct, pgm_correct = 0, 0, 0, 0, 0, 0
+            min_maj_correct, min_tf_correct, min_em_correct, min_em_reg_correct, min_em_diag_correct, min_pgm_correct, min_total = 0, 0, 0, 0, 0, 0, 0
 
             for cr_idx, cr in enumerate(claim_records):
                 tv, fv = cr["true_votes"], cr["false_votes"]
@@ -560,6 +566,7 @@ async def run_suite2(args: argparse.Namespace) -> Dict[str, Any]:
                 p_tf = tf_q[cr_idx]
                 p_em = em_q[cr_idx]
                 p_em_reg = em_reg_q[cr_idx]
+                p_em_diag = em_diag_q[cr_idx]
                 # Retrieve true-claim and false-claim PGM posteriors (max across asserting edges of same triple)
                 p_pgm_t = max((rep_sw.beliefs[fact_var_id(eid)].expected_value for eid in cr["e_true_ids"]), default=0.0)
                 p_pgm_f = max((rep_sw.beliefs[fact_var_id(eid)].expected_value for eid in cr["e_false_ids"]), default=0.0)
@@ -570,6 +577,7 @@ async def run_suite2(args: argparse.Namespace) -> Dict[str, Any]:
                 tf_probs.append(p_tf)
                 em_probs.append(p_em)
                 em_reg_probs.append(p_em_reg)
+                em_diag_probs.append(p_em_diag)
                 pgm_probs.append(p_pgm)
                 y_true.append(1)
                 # Also evaluate the false claim (label=0) so Brier & ECE measure both classes cleanly!
@@ -577,6 +585,7 @@ async def run_suite2(args: argparse.Namespace) -> Dict[str, Any]:
                 tf_probs.append(1.0 - p_tf)
                 em_probs.append(1.0 - p_em)
                 em_reg_probs.append(1.0 - p_em_reg)
+                em_diag_probs.append(1.0 - p_em_diag)
                 pgm_probs.append(1.0 - p_pgm)
                 y_true.append(0)
 
@@ -584,11 +593,13 @@ async def run_suite2(args: argparse.Namespace) -> Dict[str, Any]:
                 t_ok = p_tf > 0.5
                 e_ok = p_em > 0.5
                 er_ok = p_em_reg > 0.5
+                ed_ok = p_em_diag > 0.5
                 g_ok = p_pgm > 0.5
                 maj_correct += int(m_ok)
                 tf_correct += int(t_ok)
                 em_correct += int(e_ok)
                 em_reg_correct += int(er_ok)
+                em_diag_correct += int(ed_ok)
                 pgm_correct += int(g_ok)
                 if cr["is_minority_slice"]:
                     min_total += 1
@@ -596,27 +607,50 @@ async def run_suite2(args: argparse.Namespace) -> Dict[str, Any]:
                     min_tf_correct += int(t_ok)
                     min_em_correct += int(e_ok)
                     min_em_reg_correct += int(er_ok)
+                    min_em_diag_correct += int(ed_ok)
                     min_pgm_correct += int(g_ok)
 
             clean_r = [rep_sw.beliefs[source_var_id(k)].expected_value for k in clean_keys]
             poison_r = [rep_sw.beliefs[source_var_id(k)].expected_value for k in poison_keys]
             _, mw_p_src = mannwhitneyu(clean_r, poison_r, alternative="greater")
 
-            # Counterfactual query_conditional check on the 30% poison run
+            # Truly non-mutating counterfactual solve in memory (matching query_conditional) at 30% poison
             cf_check = None
             if n_poison == 3:
-                # Clamp clean_0 to low reliability ("0.1") vs high ("0.9") on a minority claim
-                sample_cr = claim_records[65]
-                rep_cf = await rag.solve_beliefs(
-                    space=sp_sw,
+                persisted_before = await rag.store.client.get_beliefs(realm, space=sp_sw)
+                before_vals = {
+                    b.var_id: (float(b.expected_value), float(b.entropy_bits), float(b.conflict_score))
+                    for b in persisted_before
+                }
+                compiled_cf = await rag.compile_space_factor_graph(space=sp_sw)
+                rep_cf = solve_factor_graph(
+                    compiled_cf.graph,
                     evidence={source_var_id(poison_keys[0]): "0.9", source_var_id(clean_keys[0]): "0.1"},
+                    damping=0.5,
+                    max_iter=300,
                 )
-                # Verify persisted beliefs were NOT mutated by counterfactual evidence
-                persisted = await rag.store.client.get_beliefs(realm, space=sp_sw)
+                persisted_after = await rag.store.client.get_beliefs(realm, space=sp_sw)
+                after_map = {
+                    b.var_id: (float(b.expected_value), float(b.entropy_bits), float(b.conflict_score))
+                    for b in persisted_after
+                }
+                max_drift = 0.0
+                for vid, tup_before in before_vals.items():
+                    tup_after = after_map[vid]
+                    for a_v, b_v in zip(tup_before, tup_after):
+                        max_drift = max(max_drift, abs(a_v - b_v))
+                assert len(persisted_after) == len(persisted_before) and max_drift == 0.0, (
+                    f"Persisted beliefs mutated during counterfactual solve! max_drift={max_drift}"
+                )
                 cf_check = {
-                    "persisted_count": len(persisted),
-                    "counterfactual_converged": rep_cf.converged,
+                    "persisted_count_before": len(persisted_before),
+                    "persisted_count_after": len(persisted_after),
+                    "max_persisted_belief_drift": max_drift,
+                    "counterfactual_converged": bool(rep_cf.converged),
+                    "counterfactual_iterations": int(rep_cf.iterations),
+                    "clean_0_persisted_expected": round(before_vals[source_var_id(clean_keys[0])][0], 4),
                     "clean_0_clamped_expected": round(rep_cf.beliefs[source_var_id(clean_keys[0])].expected_value, 4),
+                    "poison_0_persisted_expected": round(before_vals[source_var_id(poison_keys[0])][0], 4),
                     "poison_0_clamped_expected": round(rep_cf.beliefs[source_var_id(poison_keys[0])].expected_value, 4),
                 }
 
@@ -629,21 +663,25 @@ async def run_suite2(args: argparse.Namespace) -> Dict[str, Any]:
                 "truthfinder_accuracy": round(tf_correct / len(claim_records), 4),
                 "em_dawid_skene_accuracy": round(em_correct / len(claim_records), 4),
                 "em_dawid_skene_reg_accuracy": round(em_reg_correct / len(claim_records), 4),
+                "em_dawid_skene_diag_accuracy": round(em_diag_correct / len(claim_records), 4),
                 "pgm_accuracy": round(pgm_correct / len(claim_records), 4),
                 "minority_slice_majority_acc": round(min_maj_correct / max(1, min_total), 4),
                 "minority_slice_truthfinder_acc": round(min_tf_correct / max(1, min_total), 4),
                 "minority_slice_em_dawid_skene_acc": round(min_em_correct / max(1, min_total), 4),
                 "minority_slice_em_dawid_skene_reg_acc": round(min_em_reg_correct / max(1, min_total), 4),
+                "minority_slice_em_dawid_skene_diag_acc": round(min_em_diag_correct / max(1, min_total), 4),
                 "minority_slice_pgm_acc": round(min_pgm_correct / max(1, min_total), 4),
                 "majority_brier": round(compute_brier(maj_probs, y_true), 4),
                 "truthfinder_brier": round(compute_brier(tf_probs, y_true), 4),
                 "em_dawid_skene_brier": round(compute_brier(em_probs, y_true), 4),
                 "em_dawid_skene_reg_brier": round(compute_brier(em_reg_probs, y_true), 4),
+                "em_dawid_skene_diag_brier": round(compute_brier(em_diag_probs, y_true), 4),
                 "pgm_brier": round(compute_brier(pgm_probs, y_true), 4),
                 "majority_ece": round(compute_ece(maj_probs, y_true), 4),
                 "truthfinder_ece": round(compute_ece(tf_probs, y_true), 4),
                 "em_dawid_skene_ece": round(compute_ece(em_probs, y_true), 4),
                 "em_dawid_skene_reg_ece": round(compute_ece(em_reg_probs, y_true), 4),
+                "em_dawid_skene_diag_ece": round(compute_ece(em_diag_probs, y_true), 4),
                 "pgm_ece": round(compute_ece(pgm_probs, y_true), 4),
                 "mean_clean_E_R": round(float(np.mean(clean_r)), 4),
                 "mean_poison_E_R": round(float(np.mean(poison_r)), 4),
