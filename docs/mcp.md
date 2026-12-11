@@ -298,7 +298,7 @@ The assistant calls `ingest_documents(path="./docs/adr", order_by="filename")`.
 
 ## 4. Complete MCP Surface Reference
 
-### 29 Tools
+### 31 Tools
 
 **Core Bi-Temporal Memory (8):**
 
