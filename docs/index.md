@@ -34,12 +34,12 @@ createdb mydb && psql -d mydb -c "CREATE EXTENSION vector;"
 No local Postgres? Use free-tier Neon or Supabase in 60 seconds via the [cloud quickstart](https://github.com/crajah/post-graph-rag/blob/main/examples/00_neon_supabase_quickstart.md). Then point it at any OpenAI-compatible endpoint and run [`examples/02_supersession.py`](https://github.com/crajah/post-graph-rag/tree/main/examples): three filings arrive in order, each naming a different CFO, and you get one current answer with the other two returned as prior holders rather than as competing present-tense facts. It costs a fraction of a cent and takes about a minute.
 
 **What's new in `v1.23` to `v1.31` (all strictly opt-in, zero schema or query overhead when disabled):**
-- **Unified Bayesian Decision Layer & EVPI/VoI (`v1.31.0`):** Composes PGM posteriors, Value Learning utility (with opt-in empirical-Bayes `use_empirical_bayes_prior=True`), and Domain Trust guards into Bayes-optimal `ACT` / `VERIFY` / `ABSTAIN` verdicts (`rag.decide()`), budget-constrained active verification queues (`rag.plan_verifications()`), and decision-annotated retrieval (`QueryParam(use_decision_policy=True)`). See **[Bayesian Decision Layer Guide](decision.html)**.
-- **Domain-Scoped Transferable Trust & Entity Belief-Time Gating (`v1.30.0`):** Automatic Concept-DAG + `OntologySpec.disjoint_with` `DomainTransferGraph` (`build_domain_transfer_graph()`, `infer_domain_trust()`), orthogonal integrity vs. domain competence, 2-hop asymmetric-negative endorsement walks, domain-coupled PGM source reliability `R_{p,d}`, empirical damping on prediction misses, plus point-in-time `entities_data` belief-time gating (`0.0%` historical leakage). See **[Domain Trust & Belief-Time Guide](domain-trust.html)**.
-- **Probabilistic Graph Model (`v1.29.0`):** Pure-Python Discrete Factor Graph compiler and damped Loopy Belief Propagation (zero NumPy required; `11.67 ms` median on 150 vars / 180 factors), Dawid-Skene latent source reliability `E[R_d]`, calibrated uncertainty vs. active contradiction (`conflict_score`), bi-temporal zero-leakage safety, and counterfactual `query_conditional()`. See **[PGM Guide](pgm.html)**.
-- **Predicted vs. Actual Value Learning (`v1.28.0`):** Zero-LLM 3-factor cold-start utility predictor (`predict_value()` in `5.43 ms` median), immutable PostgreSQL `outcome_events` ledger, context-aware ranking (`quick_solo_lunch` vs. `date_night`), and attribution-weighted credit backpropagation (`0.9966` held-out NDCG@5 vs. `0.1060` vector baseline). See **[Value Learning Guide](value-learning.html)**.
+- **Unified Bayesian Decision Layer & EVPI/VoI (`v1.31.0`):** Composes PGM posteriors, Value Learning utility (with opt-in empirical-Bayes `use_empirical_bayes_prior=True`), and Domain Trust guards into Bayes-optimal `ACT` / `VERIFY` / `ABSTAIN` verdicts (`rag.decide()`), budget-constrained active verification queues (`rag.plan_verifications()`), and decision-annotated retrieval (`QueryParam(use_decision_policy=True)`). On stateful multi-session FaithEval, lifts `qwen3-8b` from `42.5% -> 87.5%` and `gemini-3.6-flash` from `47.5% -> 95.0%` (`0.0%` catastrophic errors), while EVPI lifts 30-claim active verification net utility to `+6.649` (`100%` high-stakes coverage) vs. `+2.563` (`0%`) for Shannon entropy. See **[Bayesian Decision Layer Guide](decision.html)**.
+- **Domain-Scoped Transferable Trust & Entity Belief-Time Gating (`v1.30.0`):** Automatic Concept-DAG + `OntologySpec.disjoint_with` `DomainTransferGraph` (`build_domain_transfer_graph()`, `infer_domain_trust()`), orthogonal integrity vs. domain competence, 2-hop asymmetric-negative endorsement walks (`0/40` Guha distrust flips), domain-coupled PGM source reliability `R_{p,d}`, empirical damping on prediction misses (`-31.1%` miss MAE), plus point-in-time `entities_data` belief-time gating (`10/10 -> 0/10` Boeing 10-K leaking queries, `p = 1.08e-5`, `0` fast-path DB calls). See **[Domain Trust & Belief-Time Guide](domain-trust.html)**.
+- **Probabilistic Graph Model (`v1.29.0`):** Pure-Python Discrete Factor Graph compiler and damped Loopy Belief Propagation (zero NumPy required; `4.44e-16` tree exactness, `10.45 ms` conflict separation at `AUROC = 1.0000`, `1.15 s` at 20,000 vars, `97.5%` truth discovery at `50%` poison), Dawid-Skene latent source reliability `E[R_d]`, Jensen-Shannon distance `conflict_score`, bi-temporal zero-leakage safety, and non-mutating counterfactual `query_conditional()` (`0.0` persisted belief drift). See **[PGM Guide](pgm.html)**.
+- **Predicted vs. Actual Value Learning (`v1.28.0` + Empirical-Bayes `v1.31.0`):** Zero-LLM 3-factor cold-start utility predictor (`predict_value()` in `5.43 ms` median), immutable PostgreSQL `outcome_events` ledger, continuous-time empirical-Bayes prior shrinkage (`use_empirical_bayes_prior=True`), and attribution-weighted credit backpropagation. Cuts opposing-preference Epinions/Ciao late MAE by `33.6%` (`p = 4.83e-4`) and leads Context-Contrast NDCG@5 (`0.9032`, beating `LinUCB` at `0.8973`). See **[Value Learning Guide](value-learning.html)**.
 - **Multi-Step Agentic Retrieval (`agentic_query()`):** Reaches **91.4% All-5 / 90.2% Cat 1-4** across all 10 LoCoMo conversations (`1,986` QAs, 3-judge panel, `1.94` avg steps).
-- **Living Memory & Governance (`v1.23` to `v1.27`):** Continuous-Time Decaying Signals (`trust`, `salience`, `relevance`, bi-temporal ripple & `min_signal` hard filtering), Semantic Concept Overlays & Self-Auditing Ontologies, batched `source_doc_keys` provenance, and zero-`DELETE` `tombstone_document()`. [Jump to `v1.23` to `v1.29` details](#semantic-concepts-ontology-governance-signals-and-provenance-123-to-127).
+- **Living Memory & Governance (`v1.23` to `v1.27`):** Continuous-Time Decaying Signals (`trust`, `salience`, `relevance`, bi-temporal ripple & `min_signal` hard filtering), Semantic Concept Overlays & Self-Auditing Ontologies, batched `source_doc_keys` provenance, and zero-`DELETE` `tombstone_document()`. [Jump to `v1.23` to `v1.31` details](#semantic-concepts-ontology-governance-signals-and-provenance-123-to-127).
 - **31-Tool Zero-Key MCP Server (`post-graph-rag-mcp` `v0.5.0`):** Full MCP parity covering memory, bi-temporal queries, Signals, Concepts, Ontology, Provenance, Tombstoning, Value Learning (`predict_value`, `record_outcome`, `value_calibration_stats`), PGM (`solve_beliefs`, `most_uncertain_facts`, `source_reliability`), Domain-Scoped Transferable Trust (`infer_domain_trust`), and Bayesian Decision / EVPI (`evaluate_decision`, `plan_verifications`). See **[MCP Guide](mcp.html)**.
 
 **[GitHub](https://github.com/crajah/post-graph-rag)** · **[Claude / Gemini / Cursor MCP Guide](mcp.html)** · **[Decision & EVPI](decision.html)** · **[Domain Trust](domain-trust.html)** · **[Value Learning](value-learning.html)** · **[Probabilistic Graph Model](pgm.html)** · **[Runnable examples](https://github.com/crajah/post-graph-rag/tree/main/examples)** · **[Paper 1 (arXiv v4)](https://arxiv.org/abs/2608.24921)** · **[Paper 2 (arXiv:2612.14093)](https://arxiv.org/abs/2612.14093)** · **[post-graph, the layer underneath](https://crajah.github.io/post-graph/)** · Apache 2.0
@@ -81,7 +81,7 @@ To be precise about what is novel here, since the field moves quickly:
 | Bayesian Decision Layer & EVPI/VoI (`decide`, `plan_verifications`, `v1.31`) | ❌ | ❌ | ❌ | ❌ | ✅ |
 | Runs on PostgreSQL + `pgvector` only | ❌ | partial | ❌ | ❌ | ✅ |
 | Transaction spanning graph **and** app tables | ❌ | ❌ | ❌ | ❌ | ✅ |
-| Zero-key 29-tool MCP server (embedded Postgres + ONNX) | ❌ | ❌ | ❌ | ❌ | ✅ |
+| Zero-key 31-tool MCP server (embedded Postgres + ONNX) | ❌ | ❌ | ❌ | ❌ | ✅ |
 
 Two of the foundational rows are the reason this library exists.
 
@@ -89,7 +89,7 @@ Two of the foundational rows are the reason this library exists.
 
 **The controlled predicate vocabulary** is the unglamorous one, and it decides whether you have a graph or a picture of a graph. An LLM asked for relations returns 460 distinct labels across 421 edges. That is readable and unqueryable. Constrained extraction is what makes `WHERE relation_type = 'worked_with'` return rows.
 
-Community summarisation is Microsoft GraphRAG's contribution, adopted here rather than invented. The `v1.23` to `v1.29` rows layer strictly opt-in living-memory, governance, closed-loop value learning, and discrete probabilistic inference onto the exact same PostgreSQL tables (zero schema or query overhead when disabled). And the final storage and MCP rows are architectural: everything else in this table needs a second datastore, so no transaction can span your knowledge graph and the application data it describes.
+Community summarisation is Microsoft GraphRAG's contribution, adopted here rather than invented. The `v1.23` to `v1.31` rows layer strictly opt-in living-memory, governance, empirical-Bayes value learning, discrete probabilistic inference, domain-scoped transferable trust, and Bayesian decision/EVPI active verification onto the exact same PostgreSQL tables (zero schema or query overhead when disabled). And the final storage and MCP rows are architectural: everything else in this table needs a second datastore, so no transaction can span your knowledge graph and the application data it describes.
 
 This article walks through those mechanisms, along with entity resolution and concurrency. Every claim carries the measurement behind it: against LightRAG on identical corpus, model and embeddings, and against Zep's published LongMemEval numbers on the full 500-question set. Where a mechanism was measured and did not pay, that is here too — knowing which levers move a benchmark and which do not is most of the value.
 
@@ -150,15 +150,17 @@ Across all 10 conversations (`272` sessions, all `1,986` official questions acro
 
 *Open-Domain (Cat 3) on `agentic_query()` is `70.8%`. Full harness, judge votes, and checkpoints ship in `evaluation/locomo/`.*
 
-### Closed-loop Value Learning (`v1.28`) and Probabilistic Graph Model (`v1.29`)
+### Decision-Theoretic Memory Stack (`v1.28` to `v1.31`): Five Audited PostgreSQL 18 Suites
 
-Both `v1.28.0` and `v1.29.0` are measured against real PostgreSQL + `pgvector` with zero mocked stores (`tests/test_value_rag.py` and `tests/test_pgm_rag.py`):
+All four opt-in decision-theoretic layers (`post-graph==1.24.0`, `post-graph-rag==1.31.0`) are evaluated directly on live PostgreSQL 18 + `pgvector` across real public datasets (Epinions, Ciao, Salesforce FaithEval across 10 QA benchmarks, and five Boeing SEC 10-K filings) against `LinUCB`, `TruthFinder`, `EM Dawid-Skene`, and Guha et al. (2004) in `evaluation/paper3_*.py`:
 
-| Subsystem | Headline verified numbers |
-| :--- | :--- |
-| **Predicted vs. Actual Value (`v1.28.0`)** · [guide](value-learning.html) | Cold-start `predict_value()` **`5.43 ms`** median (`5.97 ms` p95, **0** LLM / embed calls); 60 closed-loop trials reach **`0.9966`** held-out NDCG@5 vs. `0.1060` vector baseline, Top-3 utility **`+0.8833`** vs. `-0.8567`, MAE **`0.7568 -> 0.2527`** (`p = 6.78e-10`), context separation `+0.4797` (`quick_solo_lunch`) vs. `-0.5214` (`date_night`), `0.0%` tenant leakage. |
-| **Probabilistic Graph Model (`v1.29.0`)** · [guide](pgm.html) | Pure-Python damped Loopy BP (zero NumPy): `< 1e-10` tree/chain exactness vs. brute force, **`11.67 ms`** median (150 vars / 180 factors), **`1.04 s`** (20k vars), **Brier `< 0.05`**, **ECE `< 0.15`**, Dawid-Skene poisoned-source `E[R_d] < 0.35` vs. clean `> 0.60`, `0.0%` future/tenant leakage. |
-| **Domain-Scoped Transferable Trust & Entity Belief-Time Gating (`v1.30.0`)** · [guide](domain-trust.html) | Concept-DAG + `OntologySpec.disjoint_with` `DomainTransferGraph` (`0.0` cross-barrier leak across descendants), orthogonal integrity vs. competence (`value_baseline_spillover=0.0`), 2-hop asymmetric-negative endorsement walks, domain-coupled PGM `R_{p,d}`, empirical miss damping, 29th MCP tool `infer_domain_trust`, plus `0.0%` entity-channel historical belief-time leakage via `entities_data` snapshots. |
+| Suite / Subsystem | Dataset & Scale | Headline Verified Results (Live PostgreSQL 18) |
+| :--- | :--- | :--- |
+| **Suite 1: Outcome Value Learning + EB Prior (`v1.28`/`v1.31`)** · [guide](value-learning.html) | Epinions + Ciao (`1,000` stream + `20` opposing-preference users, 0 LLM calls) | Empirical-Bayes `prior_mean` cuts general overall MAE `0.6609 -> 0.5967` (beating flat Signals `0.6084`, `p = 2.66e-5`); cuts opposing-preference late MAE by **`33.6%`** (`0.7130 -> 0.4733`, `p = 4.83e-4`) and leads Context-Contrast NDCG@5 (**`0.9032`** vs. `LinUCB` `0.8973`). Cold-start `predict_value()` median `5.43 ms`. |
+| **Suite 2: Discrete Factor Graphs & Dawid-Skene BP (`v1.29`)** · [guide](pgm.html) | Salesforce FaithEval (`200` qid pairs + `80`-claim poison sweep `10%-50%`, 0 NumPy) | Jensen-Shannon distance `conflict_score` separates active contradiction from ignorance at **`AUROC = 1.0000`** (`10.45 ms`, `p = 2.82e-39`) where Shannon entropy scores `0.0000`; holds **`96.3%-100%`** accuracy (`97.5%` at `50%` poison vs. Majority `67.5%`, TruthFinder `70.0%`); tree exactness **`4.44e-16`**, linear scaling `8.37 ms` (150 vars) to **`1.15 s`** (20k vars); counterfactual clamping **`0.0`** drift across 169 persisted rows. |
+| **Suite 3: Domain-Scoped Transferable Trust (`v1.30`)** · [guide](domain-trust.html) | Epinions multi-domain (`40` users, `400` cold-start Movies + `40` 2-hop `trust.txt` chains) | Cuts high-stakes cross-barrier leakage from `84.5%-100%` (Global / Guha / unconstrained embeddings at `tau = 0.65`) to **`0.0%`** with **`100.0%`** high-stakes guard catch rate, **`0/40`** 2-hop distrust sign flips (vs. `40/40` Guha `B^2`), domain-coupled PGM `R_{p,d}` (`0.000000` disjoint bleed), and **`31.1%`** miss-damping MAE cut (`p = 5.06e-6`). |
+| **Suite 4: Entity Belief-Time Gating (`v1.30`)** · [guide](domain-trust.html) | Five Boeing SEC 10-K filings (`FY2006-FY2024`, 10 Q7 historical queries + 40-Q audit) | Point-in-time `entities_data` reconstruction eliminates entity belief-time leakage completely (**`10/10 -> 0/10`** leaking queries, `14/80 -> 0/80` slots, Fisher `p = 1.08e-5`), with **`0`** extra history DB calls on standard `as_believed_at=None` queries and `+9.12 ms` p50 on gated audits. |
+| **Suite 5: Bayesian Decision Layer & EVPI/VoI (`v1.31`)** · [guide](decision.html) | Dual-scale FaithEval (`qwen3-8b` + `gemini-3.6-flash`) + 30-claim EVPI budget curve | Stateful multi-session accuracy jumps `42.5% -> 87.5%` (`qwen3-8b`, `p = 5.06e-5`) and `47.5% -> 95.0%` (`gemini-3.6-flash`, `p = 2.89e-5`) with **`0.0%`** catastrophic errors on both scales; exact truncated-normal EVPI raises 30-claim net utility to **`+6.649`** (**`100%`** high-stakes coverage at `k = 10`) vs. `+2.563` (`0%`) for Shannon entropy. |
 
 ---
 ## What you can build with it
@@ -187,9 +189,9 @@ answer = await rag.query("What changed since last quarter?")
 
 `createdb`, `CREATE EXTENSION vector`, `pip install post-graph-rag`. That is the whole dependency list — plus any OpenAI-compatible endpoint, including a local one. Don't run PostgreSQL locally? See the [60-second Neon & Supabase quickstart](https://github.com/crajah/post-graph-rag/blob/main/examples/00_neon_supabase_quickstart.md).
 
-### Use in Claude, Gemini CLI, Cursor & MCP (`post-graph-rag-mcp` `v0.3.0`, 28 tools)
+### Use in Claude, Gemini CLI, Cursor & MCP (`post-graph-rag-mcp` `v0.5.0`, 31 tools)
 
-[`post-graph-rag-mcp`](mcp.html) (`v0.3.0`, 28 tools) packages the full engine (bi-temporal memory, Continuous-Time Signals, Semantic Concepts, Self-Auditing Ontology, Provenance, Tombstoning, Value Learning, and PGM) as a Model Context Protocol server (`stdio` and Streamable HTTP) with local ONNX embeddings (`fastembed`) and an optional embedded PostgreSQL 16 + `pgvector` bundle (`[embedded,local-embed]` on Python 3.12), requiring zero external services and zero sidecar LLM API keys on the interactive path:
+[`post-graph-rag-mcp`](mcp.html) (`v0.5.0`, 31 tools) packages the full engine (bi-temporal memory, entity belief-time gating, Continuous-Time Signals, Semantic Concepts, Self-Auditing Ontology, Provenance, Tombstoning, Empirical-Bayes Value Learning, PGM, Domain-Scoped Transferable Trust, and Bayesian Decision / EVPI) as a Model Context Protocol server (`stdio` and Streamable HTTP) with local ONNX embeddings (`fastembed`) and an optional embedded PostgreSQL 16 + `pgvector` bundle (`[embedded,local-embed]` on Python 3.12), requiring zero external services and zero sidecar LLM API keys on the interactive path:
 
 ```bash
 # Claude Code (zero-config embedded Postgres + local embeddings)
@@ -199,7 +201,7 @@ claude mcp add post-graph-rag -- uvx --python 3.12 --from "post-graph-rag-mcp[em
 gemini mcp add post-graph-rag uvx -- --python 3.12 --from "post-graph-rag-mcp[embedded,local-embed]" post-graph-rag-mcp
 ```
 
-For **Claude Desktop**, **Cursor**, **Windsurf**, **VS Code** (`.vscode/mcp.json`), **Codex CLI**, external PostgreSQL / Neon / Supabase, shared Docker Compose HTTP deployment, and a full reference of all **28 MCP tools** (Core Memory, Concepts, Ontology, Signals, Predicted vs. Actual Value, and Probabilistic Graph Model), **6 resources**, and **3 prompts**, see the **[MCP & AI Client Guide](mcp.html)**.
+For **Claude Desktop**, **Cursor**, **Windsurf**, **VS Code** (`.vscode/mcp.json`), **Codex CLI**, external PostgreSQL / Neon / Supabase, shared Docker Compose HTTP deployment, and a full reference of all **31 MCP tools** (Core Memory, Concepts, Ontology, Signals, Value Learning, Probabilistic Graph Model, Domain-Scoped Transferable Trust, and Bayesian Decision / EVPI), **6 resources**, and **3 prompts**, see the **[MCP & AI Client Guide](mcp.html)**.
 
 ---
 
@@ -870,12 +872,14 @@ The empirical lesson matches our earlier temporal-rendering finding: on smaller 
 
 ---
 
-## Predicted vs. Actual Value & Probabilistic Graph Model (`1.28` to `1.29`)
+## Decision-Theoretic Agent Memory (`1.28` to `1.31`)
 
-Two additional strictly opt-in reasoning layers build directly on `post-graph>=1.22.0` and Continuous-Time Signals while keeping zero schema changes and zero query overhead when disabled:
+Four strictly opt-in decision-theoretic layers build directly on `post-graph>=1.24.0` and Continuous-Time Signals while keeping zero schema changes, zero raw SQL in any Paper 3 RAG layer, and zero query overhead when disabled:
 
-- **Predicted vs. Actual Value Learning (`1.28.0`):** Deterministic zero-LLM 3-factor cold-start predictor (`predict_value()` in 5.43 ms median, combining source earned credit, concept/graph neighborhood credit, and `pgvector` kNN over previously experienced items), immutable PostgreSQL `outcome_events` ledger with scale adapters (`signed`, `unit`, `stars5`), context separation (`quick_solo_lunch` vs. `date_night`), attribution-weighted prediction-error credit backpropagation (`record_outcome()`), and chronological calibration stats (`value_calibration_stats()`). Over 60 closed-loop recommendation trials: held-out **NDCG@5 `0.9966`** vs. `0.1060` vector baseline, Top-3 realized utility **`+0.8833`** vs. `-0.8567`, early-to-late MAE **`0.7568 -> 0.2527`** (`p = 6.78e-10`), and **`0.0%`** tenant leakage. See **[Value Learning Guide](value-learning.html)**.
-- **Probabilistic Graph Model (`1.29.0`):** Pure-Python Discrete Factor Graph compiler and damped Loopy Belief Propagation (zero NumPy required; `< 1e-10` vs. brute-force exactness, 11.67 ms median on 150 vars / 180 factors, 1.04 s on 20,000 vars). Infers Dawid-Skene latent source reliabilities `E[R_d]` without manual trust edits, separates active contradiction (`conflict_score`) from unverified ignorance, compiles Signals (`beta * atanh(clip(s))`) and ontology/concept mutex and implication constraints, enforces bi-temporal zero-leakage safety under `as_of` / `as_believed_at`, and exposes `solve_beliefs()`, `most_uncertain_facts()`, `get_source_reliability()`, and counterfactual `query_conditional()`. Verified **Brier `< 0.05`**, **ECE `< 0.15`**, poisoned-source `E[R_d] < 0.35`, and **`0.0%`** future/tenant leakage. See **[Probabilistic Graph Model Guide](pgm.html)**.
+- **Predicted vs. Actual Value Learning + Empirical-Bayes Prior (`1.28.0` / `1.31.0`):** Deterministic zero-LLM 3-factor cold-start predictor (`predict_value()`), immutable PostgreSQL `outcome_events` ledger with scale adapters (`signed`, `unit`, `stars5`), continuous-time hierarchical empirical-Bayes prior shrinkage (`use_empirical_bayes_prior=True`, `get_outcome_prior_mean()`), and attribution-weighted prediction-error credit backpropagation (`record_outcome()`). On real Epinions + Ciao streams, cuts opposing-preference late MAE by **`33.6%`** (`p = 4.83e-4`) and leads Context-Contrast NDCG@5 (**`0.9032`** vs. `LinUCB` `0.8973`). See **[Value Learning Guide](value-learning.html)**.
+- **Probabilistic Graph Model (`1.29.0`):** Pure-Python Discrete Factor Graph compiler and damped Loopy Belief Propagation (zero NumPy required; `4.44e-16` tree exactness vs. brute force, `8.37 ms` at 150 vars to `1.15 s` at 20,000 vars). Infers Dawid-Skene latent source reliabilities `E[R_d]` without manual trust edits (`97.5%` truth discovery at `50%` poison), separates active contradiction from unverified ignorance via Jensen-Shannon distance `conflict_score` (`AUROC = 1.0000`, `10.45 ms`), enforces bi-temporal zero-leakage safety, and runs non-mutating counterfactual `query_conditional()` (`0.0` persisted belief drift). See **[Probabilistic Graph Model Guide](pgm.html)**.
+- **Domain-Scoped Transferable Trust & Entity Belief-Time Gating (`1.30.0`):** Zero-new-table read-time `DomainTransferGraph` keeping baseline integrity (`signals["trust"]`) strictly orthogonal to domain competence (`value_credit:<domain>`), enforcing ancestor-inherited `disjoint_with` barriers (`0.0%` high-stakes leakage vs. `84.5%-100%` baselines), asymmetric-negative 2-hop endorsement walks (`0/40` Guha distrust flips), domain-coupled PGM `R_{p,d}`, and empirical miss damping (`-31.1%` miss MAE), alongside point-in-time `entities_data` belief-time snapshots (`10/10 -> 0/10` Boeing 10-K leaking queries, `p = 1.08e-5`, `0` fast-path overhead). See **[Domain Trust & Belief-Time Guide](domain-trust.html)**.
+- **Unified Bayesian Decision Layer & Exact EVPI/VoI (`1.31.0`):** Composes PGM posteriors, Value Learning utility, and Domain Trust stakes guards into closed-form `EU(ACT)` and exact truncated-normal `EVPI` (`rag.decide()`, `rag.plan_verifications()`, `QueryParam(use_decision_policy=True)`). Lifts stateful multi-session FaithEval accuracy to **`87.5%`** (`qwen3-8b`) and **`95.0%`** (`gemini-3.6-flash`, `p = 2.89e-5`) with **`0.0%`** catastrophic errors, while EVPI lifts 30-claim active verification net utility to **`+6.649`** (`100%` high-stakes coverage) vs. `+2.563` (`0%`) for Shannon entropy. See **[Bayesian Decision Layer Guide](decision.html)**.
 
 ```python
 from post_graph_rag import GraphRAG, QueryParam, RAGConfig
@@ -884,23 +888,34 @@ rag = GraphRAG(RAGConfig(
     enable_signals=True,
     enable_value_learning=True,
     enable_pgm=True,
+    enable_domain_transfer=True,
+    use_empirical_bayes_prior=True,
+    use_decision_policy=True,
     functional_predicates={"cfo"},
+    domain_stakes={"medical": "high", "personal_finance": "high"},
 ))
 await rag.initialize()
 
-# Value Learning (v1.28): cold-start prediction + closed-loop credit backpropagation
+# Value Learning + Empirical-Bayes prior (v1.28 / v1.31)
 pred = await rag.predict_value("Ramen Nagi", kind="entity", context="quick_solo_lunch")
 receipt = await rag.record_outcome("Ramen Nagi", actual_value=5.0, scale="stars5", context="quick_solo_lunch")
 stats = await rag.value_calibration_stats(context="quick_solo_lunch")
 
-# Probabilistic Graph Model (v1.29): Loopy BP, Dawid-Skene source reliability, counterfactuals
-report = await rag.solve_beliefs(space="default")
-sources = await rag.get_source_reliability(space="default")
+# Probabilistic Graph Model + Domain-Coupled R_{p,d} (v1.29 / v1.30)
+dtg = await rag.build_domain_transfer_graph()
+report = await rag.solve_beliefs(space="default", use_domain_transfer=True, domain_transfer_graph=dtg)
 uncertain = await rag.most_uncertain_facts(limit=10, min_conflict=0.3, space="default")
 cf = await rag.query_conditional(
     "Who is the CFO if the Q3 press release is false?",
     evidence={"vertex:documents:q3_press_release.txt": "0.1"},
 )
+
+# Domain-Scoped Transferable Trust (v1.30)
+trust = await rag.infer_domain_trust("Alice", domain="medical", transfer_graph=dtg)
+
+# Unified Bayesian Decision Layer & EVPI Active Verification (v1.31)
+verdict = await rag.decide("Dr_Smith", kind="entity", domain="medical", stakes="high")
+probes = await rag.plan_verifications(budget=5)
 ```
 
 ---
@@ -949,9 +964,9 @@ python evaluation/temporal_eval.py --corpus evaluation/sec_boeing \
 
 That reports supersessions, validity intervals, dormant entities and as-of retrieval on a corpus whose facts genuinely change. Alongside it: corpus fetching, indexing with configurable models and vocabularies, a graph analysis report covering cross-document resolution and predicate distribution, a realm-diffing tool, the blind A/B judge used to set the retrieval quota, and the LightRAG comparison script. Every table here is reproducible rather than asserted.
 
-The architecture and evaluation methodology are written up across two companion papers: [arXiv:2608.24921](https://arxiv.org/abs/2608.24921) (v4 covers the core bi-temporal design, extraction-time gates, deterministic supersession, the LightRAG comparison, LongMemEval, ECT-QA, and the full 1,986-QA LoCoMo agentic evaluation) and [arXiv:2612.14093](https://arxiv.org/abs/2612.14093) (*Living, Governed Agent Memory in PostgreSQL*: seven paired PostgreSQL 18 ablations covering continuous-time decaying signals, Boeing 10-K hub-safe retraction and zero-`DELETE` tombstoning, Semantic Concept DAGs, self-auditing ontologies, and multi-tenant partition concurrency).
+The architecture and evaluation methodology are written up across a three-paper trilogy: [Paper 1 (arXiv:2608.24921)](https://arxiv.org/abs/2608.24921) (v4 covers core bi-temporal design, extraction-time gates, deterministic supersession, LightRAG comparison, LongMemEval, ECT-QA, and the full 1,986-QA LoCoMo agentic evaluation), [Paper 2 (arXiv:2612.14093)](https://arxiv.org/abs/2612.14093) (*Living, Governed Agent Memory in PostgreSQL*: seven paired PostgreSQL 18 ablations covering continuous-time decaying signals, Boeing 10-K hub-safe retraction and zero-`DELETE` tombstoning, Semantic Concept DAGs, self-auditing ontologies, and multi-tenant partition concurrency), and **Paper 3** (*Decision-Theoretic Agent Memory in PostgreSQL*, arXiv preprint pending: five PostgreSQL 18 evaluation suites on Epinions, Ciao, Salesforce FaithEval, and Boeing 10-Ks covering empirical-Bayes outcome value learning, pure-Python factor-graph BP & Dawid-Skene truth discovery, domain-scoped transferable trust, entity belief-time hardening, and exact EVPI/VoI active verification).
 
-**[GitHub](https://github.com/crajah/post-graph-rag)** · **[PyPI (`post-graph-rag` `v1.29.0`)](https://pypi.org/project/post-graph-rag/)** · **[PyPI (`post-graph-rag-mcp` `v0.3.0`)](https://pypi.org/project/post-graph-rag-mcp/)** · **[MCP Guide](mcp.html)** · **[Value Learning](value-learning.html)** · **[PGM](pgm.html)** · **[post-graph (`v1.22.0`)](https://crajah.github.io/post-graph/)**
+**[GitHub](https://github.com/crajah/post-graph-rag)** · **[PyPI (`post-graph-rag` `v1.31.0`)](https://pypi.org/project/post-graph-rag/)** · **[PyPI (`post-graph-rag-mcp` `v0.5.0`, 31 tools)](https://pypi.org/project/post-graph-rag-mcp/)** · **[MCP Guide](mcp.html)** · **[Decision & EVPI](decision.html)** · **[Domain Trust](domain-trust.html)** · **[Value Learning](value-learning.html)** · **[PGM](pgm.html)** · **[post-graph (`v1.24.0`)](https://crajah.github.io/post-graph/)**
 
 Apache 2.0 licensed, built on PostgreSQL and pgvector, with multi-tenant realms, audit tables and append-only history — because a knowledge graph you cannot isolate, roll back or explain is not one you can put into production.
 

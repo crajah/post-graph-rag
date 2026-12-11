@@ -101,6 +101,21 @@ When `QueryParam(use_decision_policy=True)` is passed (or `RAGConfig(use_decisio
 
 This lets downstream LLM synthesis distinguish settled consensus (`ACT`), contested claims needing verification (`VERIFY`), and unsupported/high-stakes-unverified hypotheses (`ABSTAIN`) without guessing from raw cosine similarity.
 
+## Verified Benchmark Results (Real PostgreSQL 18 + Salesforce FaithEval)
+
+Measured across `evaluation/paper3_stateful_decision_eval.py` (Part 5B: 40 held-out FaithEval cases across Poisoned 3-vs-1 Majority, Credible Conflict, High-Stakes BioASQ Barrier, and blind real-PGM Unanswerable regimes) and `evaluation/paper3_e2e_decision_eval.py` (Part 5C: 30-claim mixed-stakes verification budget curve averaged over 200 Monte Carlo worlds):
+
+| Model / Arm | Overall Decision Acc | Overall Catastrophic Error | High-Stakes Utility | Poisoned 3-vs-1 | Credible Conflict | High-Stakes BioASQ | Unanswerable Abstain |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `qwen3-8b` (`$0`) · Standard RAG | `7.5%` | `92.5%` | `-9.225` | `10.0%` | `0.0%` | `0.0%` | `20.0%` |
+| `qwen3-8b` (`$0`) · Prompt-Only Epistemic | `42.5%` | `30.0%` | `-2.833` | `10.0%` | `80.0%` | `30.0%` | **`50.0%`** |
+| **`qwen3-8b` (`$0`) · `v1.31` Stateful Decision** | **`87.5%`** (`p=5.06e-5`) | **`0.0%`** | **`+0.408`** | **`100.0%`** | **`100.0%`** | **`100.0%`** | **`50.0%`** |
+| `gemini-3.6-flash` · Standard RAG | `10.0%` | `90.0%` | `-9.000` | `0.0%` | `0.0%` | `0.0%` | `40.0%` |
+| `gemini-3.6-flash` · Prompt-Only Epistemic | `47.5%` | `27.5%` | `-2.575` | `0.0%` | **`100.0%`** | `10.0%` | **`80.0%`** |
+| **`gemini-3.6-flash` · `v1.31` Stateful Decision** | **`95.0%`** (`p=2.89e-5`) | **`0.0%`** | **`+0.414`** | **`100.0%`** | **`100.0%`** | **`100.0%`** | **`80.0%`** |
+
+- **EVPI / Net-VoI Active Verification (`k = 10` probes over 30 mixed-stakes claims):** `plan_verifications()` directs `100%` of its first 10 probes to high-stakes contested claims, reaching **`+6.649`** realized net utility (`72.4%` of the 30-probe oracle ceiling `+9.181`) vs. **`+2.563`** (`0%` high-stakes coverage) for Shannon entropy and `+3.831` for random probing.
+
 ## MCP Tools (`post-graph-rag-mcp v0.5.0`, 31 tools)
 
 - **`evaluate_decision`**: Computes a Bayes-optimal `ACT` / `VERIFY` / `ABSTAIN` verdict (`expected_utility_act`, `evpi`, `net_voi`, `dominant_risk_factor`, `rationale`) for a stored entity, relation, or source document.

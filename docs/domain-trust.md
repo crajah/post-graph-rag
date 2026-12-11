@@ -6,12 +6,12 @@ description: "Concept-DAG domain transfer, hard disjoint_with barriers, orthogon
 
 # Domain-Scoped Transferable Trust & Belief-Time Hardening (`v1.30.0`)
 
-`post-graph-rag>=1.30.0` (built on `post-graph>=1.23.0`, alongside `post-graph-rag-mcp v0.4.0`) ships two major governance and reasoning upgrades:
+`post-graph-rag>=1.30.0` (built on `post-graph>=1.23.0`, alongside `post-graph-rag-mcp>=0.4.0`, latest `v0.5.0` with 31 tools) ships two major governance and reasoning upgrades:
 
 1. **Domain-Scoped Transferable Trust:** Connects your stored Semantic Concept DAG, `OntologySpec.disjoint_with`, Continuous-Time Signals, Predicted vs. Actual Value Learning, and Probabilistic Graph Model (PGM) so competence transfers smoothly across related domains (for example, `restaurants -> movies`) while staying strictly blocked across disjoint high-stakes domains (for example, `restaurants -> doctors`). Strictly opt-in (`enable_domain_transfer=False` default, zero new database tables, zero overhead when disabled).
-2. **Entity-Vertex Belief-Time Gating (`as_believed_at`):** Closes the remaining `32.5%` historical entity-channel leakage identified in Paper 2 (`arXiv:2612.14093`, Q7) by reconstructing point-in-time entity descriptions from `entities_data` snapshots strictly through `post-graph` abstractions (`0.0%` historical leakage, `0` extra database queries when `as_believed_at=None`).
+2. **Entity-Vertex Belief-Time Gating (`as_believed_at`):** Closes the remaining historical entity-channel leakage identified in Paper 2 (`arXiv:2612.14093`, Q7) by reconstructing point-in-time entity descriptions from `entities_data` snapshots strictly through `post-graph` abstractions (`10/10 -> 0/10` Boeing 10-K leaking queries, Fisher `p = 1.08e-5`, `0` extra database queries when `as_believed_at=None`).
 
-**[Back to `post-graph-rag` Overview](index.html)** · **[MCP Guide (29 tools)](mcp.html)** · **[Value Learning](value-learning.html)** · **[PGM](pgm.html)** · **[GitHub](https://github.com/crajah/post-graph-rag)**
+**[Back to `post-graph-rag` Overview](index.html)** · **[MCP (`v0.5.0`, 31 tools)](mcp.html)** · **[Decision & EVPI](decision.html)** · **[Value Learning](value-learning.html)** · **[PGM](pgm.html)** · **[GitHub](https://github.com/crajah/post-graph-rag)**
 
 ---
 
@@ -66,7 +66,7 @@ receipt = await rag.record_outcome("Oppenheimer", actual_value=4.5, scale="stars
 report = await rag.solve_beliefs(use_domain_transfer=True, domain_transfer_graph=dtg)
 ```
 
-### MCP Tool (29th tool in `post-graph-rag-mcp v0.4.0`)
+### MCP Tool (`post-graph-rag-mcp>=0.4.0`, `v0.5.0` has 31 tools)
 
 `infer_domain_trust(target, domain, kind="entity", max_hops=2, hop_decay=0.5, domain_stakes=None, space=None)` exposes the full `DomainTrustReading` dictionary (`integrity_trust`, `competence_trust`, `effective_trust`, `uncertainty`, `high_stakes_unverified`, `direct_competence`, `transferred_competence`, `multihop_competence`, and `evidence_details`) directly to Claude Code, Gemini CLI, Cursor, and VS Code.
 
@@ -81,6 +81,32 @@ Previously, `query_data(..., as_believed_at=T)` gated chunks, relations, and Con
 - **Zero overhead on standard queries:** When `as_believed_at=None`, zero extra queries execute and retrieval latency is unchanged.
 - **Exact point-in-time reconstruction when `as_believed_at=T`:** Entities first observed strictly after `T` are excluded from retrieval; entities that existed at or before `T` are hydrated with their latest `entities_data` snapshot at `timestamp <= T` (so later description merges never leak backward into historical audits).
 - **Consistent across all retrieval channels:** Applies uniformly across `local`, `global`, `hybrid`, `mix`, and `naive` modes as well as `recall_as_of` in `post-graph-rag-mcp`.
+
+---
+
+## 3. Verified Benchmark Results (Real PostgreSQL 18 + `pgvector`)
+
+### Suite 3: Epinions Multi-Domain Trust & Guha (2004) (`evaluation/paper3_domain_trust_eval.py`)
+
+Measured across `40` real multi-domain Epinions users (`400` cold-start Movies predictions, production default `embedding_threshold=0.65`), `40` real 2-hop `trust.txt` chains, and `25` cross-domain disagreement users:
+
+| Trust Architecture | Cold-Start Movies MAE | Personal Fin. / Hardware Leak | High-Stakes Guard | 2-Hop Distrust Flips | Predict p50 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Global Scalar Trust | `0.7235` | `100.0%` | `0.0%` | -- | -- |
+| Guha (2004) Global `B` / `B^2` | `0.7162` | `84.5%` | `0.0%` | `40/40 (100%)` | -- |
+| Embedding-Only (`tau=0.65`, no barrier) | `0.7408` | `95.0%` | `0.0%` | -- | `6.24 ms` |
+| Isolated Per-Domain (no transfer) | `0.7458` | **`0.0%`** | `0.0%` | -- | `6.70 ms` |
+| **`DomainTransferGraph` (`v1.31`, ours)** | `0.7423` (`p=2.19e-4` vs. Isolated) | **`0.0%`** | **`100.0%`** | **`0/40 (0%)`** | **`6.06 ms`** |
+
+- **Empirical miss damping (`25` disagreement users):** Shrinks over-optimistic transfer affinity `0.5040 -> 0.0529` and cuts final miss MAE by **`31.1%`** (`1.0875 -> 0.7498`, Wilcoxon `p = 5.06e-6`) with `0.000000` baseline integrity drift.
+
+### Suite 4: Five Boeing 10-K Entity Belief-Time Replay (`evaluation/paper3_entity_bitemporal_eval.py`)
+
+| Retrieval Configuration | Future Chunks (10 Qs) | Leaking Queries (10 Qs) | Leaking Entities (80 Slots) | History DB Calls (40-Q Audit) | Latency p50 / p95 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Valid-Time Only (`as_believed_at=None`) | `87 / 126 (69.0%)` | `10 / 10 (100%)` | `14 / 80 (17.5%)` | `0` | `126.4 / 161.1 ms` |
+| `v1.29` Bi-Temporal (un-gated entities) | `0 / 60 (0.0%)` | `10 / 10 (100%)` | `14 / 80 (17.5%)` | -- | -- |
+| **`v1.31` Bi-Temporal (`entities_data` gated)** | **`0 / 60 (0.0%)`** | **`0 / 10 (0.0%)`** (`p=1.08e-5`) | **`0 / 80 (0.0%)`** | `316` | `135.5 / 154.3 ms` |
 
 ---
 

@@ -1,6 +1,6 @@
 theme: jekyll-theme-primer
 title: post-graph-rag
-description: "Bi-temporal Graph RAG (v1.29.0) & 28-tool MCP memory server on PostgreSQL + pgvector: deterministic supersession, Continuous-Time Signals, Semantic Concepts, Predicted vs. Actual Value, and Probabilistic Graph Model"
+description: "Bi-temporal Graph RAG (v1.31.0) & 31-tool MCP memory server on PostgreSQL + pgvector: deterministic supersession, zero-leakage entity belief-time gating, Continuous-Time Signals, Semantic Concepts, Empirical-Bayes Value Learning, Probabilistic Graph Model, Domain-Scoped Transferable Trust, and Bayesian Decision / EVPI Layer"
 show_downloads: false
 defaults:
   - scope:

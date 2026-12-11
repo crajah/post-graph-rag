@@ -4,13 +4,13 @@ title: "Probabilistic Graph Model (PGM) in post-graph-rag"
 description: "Opt-in Discrete Factor Graph compilation, Dawid-Skene latent source reliability, calibrated posteriors, conflict vs. ignorance separation, and counterfactual queries in PostgreSQL."
 ---
 
-# Probabilistic Graph Model (PGM) (`v1.29.0`)
+# Probabilistic Graph Model (PGM) (`v1.29.0` to `v1.31.0`)
 
-`post-graph-rag>=1.29.0` (built on `post-graph>=1.22.0`) adds a strictly opt-in **Probabilistic Graph Model (PGM)** layer over the bi-temporal knowledge graph, compiling extracted triples, source documents, ontology constraints, and Continuous-Time Signals into a discrete `FactorGraph` solved by pure-Python damped Loopy Belief Propagation (zero NumPy required).
+`post-graph-rag>=1.29.0` (built on `post-graph>=1.22.0`; with domain-coupled `R_{p,d}` in `v1.30.0` and Bayesian Decision Layer integration in `v1.31.0`) adds a strictly opt-in **Probabilistic Graph Model (PGM)** layer over the bi-temporal knowledge graph, compiling extracted triples, source documents, ontology constraints, and Continuous-Time Signals into a discrete `FactorGraph` solved by pure-Python exact log-domain tree BP and damped probability-space Loopy Belief Propagation (zero NumPy required).
 
 When `enable_pgm=False` (the default), zero `_pg_pgm_*` tables are created, zero PGM queries execute, and retrieval is 100% identical to baseline.
 
-**[Back to `post-graph-rag` Overview](index.html)** · **[MCP Guide](mcp.html)** · **[GitHub](https://github.com/crajah/post-graph-rag)**
+**[Back to `post-graph-rag` Overview](index.html)** · **[MCP (`v0.5.0`, 31 tools)](mcp.html)** · **[Decision & EVPI](decision.html)** · **[Domain Trust](domain-trust.html)** · **[Value Learning](value-learning.html)** · **[GitHub](https://github.com/crajah/post-graph-rag)**
 
 ---
 
@@ -69,16 +69,18 @@ cf = await rag.query_conditional(
 
 ---
 
-## Verified Benchmark Results (Real PostgreSQL + `pgvector`)
+## Verified Benchmark Results (Real PostgreSQL 18 + `pgvector`)
 
-Measured in `tests/test_pgm_rag.py` and `post-graph/tests/test_pgm.py`:
+Measured on live PostgreSQL 18 across real Salesforce FaithEval pairs and poison sweeps (`evaluation/paper3_pgm_eval.py`, 0 NumPy, 0 LLM calls):
 
 | Metric | Verified Result |
 | :--- | :--- |
-| **Pure-Python BP exactness vs. brute force** | `< 1e-10` max error across trees, chains, mutex, Noisy-OR, and clamped evidence |
-| **Query-time subgraph BP latency** | **11.67 ms** median (150 vars / 180 factors); **1.04 s** for 20,000-var batch |
-| **Dawid-Skene explaining-away (no manual `emit_source_signal`)** | Poisoned source `E[R_d] < 0.35`, clean sources `E[R_d] > 0.60`; poisoned uncorroborated posterior `< 0.35`, clean `> 0.60` |
-| **Posterior calibration** | **Brier `< 0.05`**, **ECE `< 0.15`**, high-conflict vs. unverified `conflict_score` gap **`> 0.40`** |
+| **Conflict vs. unverified ignorance (`200` qid-matched FaithEval pairs)** | Jensen-Shannon distance `conflict_score`: **`AUROC = 1.0000`** (`10.45 ms`, Mann-Whitney `p = 2.82e-39`) vs. Shannon entropy `AUROC = 0.0000` (`0.974` vs. `1.000` bits) |
+| **Poisoned-source truth discovery (`80` FaithEval claims, `10%-50%` poison, 0 labels)** | **`96.3%-100.0%`** overall accuracy (**`97.5%`** at `50%` poison vs. Majority `67.5%`, `TruthFinder` `70.0%`, majority-init `EM Dawid-Skene` `0.0%` symmetry flip); **`90.0%-100.0%`** minority-truth slice; Brier `0.0009-0.0307`; 10-bin ECE `0.0096-0.0294`; `E[R_clean] ~ 0.900` vs. `E[R_poison] ~ 0.100` |
+| **Pure-Python tree BP exactness vs. brute force** | **`4.44e-16`** maximum absolute marginal error (IEEE-754 machine epsilon across Unary, SourceReliability, `AtMostOneMutex`, and Noisy-OR) |
+| **`O(m)` `AtMostOneMutexFactor` & multi-component Loopy BP scaling** | Mutex `0.37 ms` (`m=20`) to `3.42 ms` (`m=200`); Loopy BP **`8.37 ms`** (150 vars / 180 factors) to **`1.15 s`** (20,000 vars / 24,000 factors) in pure Python |
+| **Non-mutating counterfactual clamping (`30%` poison graph)** | Converged in `31` iterations with **`0.0`** max drift across all `169` persisted `_pg_pgm_beliefs` rows |
+| **Domain-coupled `R_{p,d}` (`v1.30.0`, `use_domain_transfer=True`)** | Corroborated `restaurants` (`0.6722`) transfers gently to overlapping `movies` (`0.5506`) with **`0.000000`** bleed into disjoint `personal_finance` (`0.5000` prior) |
 | **Bi-temporal & multi-tenant isolation** | **`0.0%`** future leakage under `as_of`/`as_believed_at`; **`0.0%`** cross-realm/space leakage |
 
 ---
@@ -87,4 +89,4 @@ Measured in `tests/test_pgm_rag.py` and `post-graph/tests/test_pgm.py`:
 
 - **`RAGConfig` / env vars:** `enable_pgm` (`RAG_ENABLE_PGM=0`), `use_pgm_in_retrieval` (`RAG_USE_PGM_IN_RETRIEVAL=0`), `include_beliefs_in_context` (`RAG_INCLUDE_BELIEFS_IN_CONTEXT=0`), `pgm_min_posterior` (`RAG_PGM_MIN_POSTERIOR`), `pgm_mutex_epsilon` (`RAG_PGM_MUTEX_EPSILON=0.01`), `pgm_damping` (`RAG_PGM_DAMPING=0.5`), `pgm_max_iter` (`RAG_PGM_MAX_ITER=30`).
 - **`QueryParam` overrides:** `use_pgm`, `min_posterior_prob`, `include_beliefs_in_context`, `pgm_evidence`.
-- **MCP tools (`post-graph-rag-mcp>=0.3.0`):** `solve_beliefs`, `most_uncertain_facts`, `source_reliability`, plus `use_pgm`, `min_posterior_prob`, and `include_beliefs_in_context` on `recall`.
+- **MCP tools (`post-graph-rag-mcp v0.5.0`, 31 tools):** `solve_beliefs`, `most_uncertain_facts`, `source_reliability`, plus `use_pgm`, `min_posterior_prob`, and `include_beliefs_in_context` on `recall`.
